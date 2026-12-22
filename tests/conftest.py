@@ -113,7 +113,7 @@ class FakeContext:
             if platforms is not None
             else [
                 FakePlatform("wechat_native", "wechat_native"),
-                FakePlatform("qq_official", "default_1906594458"),
+                FakePlatform("qq_official", "qq_official_example"),
             ]
         )
         self.sent_messages: list[tuple[str, Any]] = []
@@ -143,6 +143,8 @@ class FakeEvent:
         umo: str | None = None,
         messages: list[Any] | None = None,
         extras: dict[str, Any] | None = None,
+        message_id: str = "",
+        is_at_or_wake_command: bool = False,
     ) -> None:
         self.message_str = message_str
         self._sender_id = sender_id
@@ -157,8 +159,13 @@ class FakeEvent:
         self.unified_msg_origin = umo or f"{platform_id}:{msg_type}:{session_id}"
         self._messages = list(messages or [])
         self._extras: dict[str, Any] = dict(extras or {})
+        self._message_id = message_id
+        self.is_at_or_wake_command = is_at_or_wake_command
         self.stopped = False
         self.sent: list[Any] = []
+
+    def get_message_id(self) -> str:
+        return self._message_id
 
     def get_message_str(self) -> str:
         return self.message_str

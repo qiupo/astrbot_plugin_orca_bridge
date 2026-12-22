@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -39,6 +38,12 @@ def build_webhook_payload(
     sender_ctx: SenderContext,
     reply_config: ReplyServerConfig,
     timestamp: str | None = None,
+    conversation_id: str = "",
+    turn: int = 1,
+    is_new_conversation: bool = False,
+    previous_request_id: str = "",
+    trigger_mode: str = "command",
+    merged_messages: int = 1,
 ) -> dict[str, Any]:
     """Build standard schema v1 webhook payload (never includes auth_token)."""
     ts = timestamp or datetime.now().astimezone().isoformat()
@@ -67,6 +72,14 @@ def build_webhook_payload(
             "id": sender_ctx.sender_id,
             "name": sender_ctx.sender_name,
             "is_admin": sender_ctx.is_admin,
+        },
+        "conversation": {
+            "id": conversation_id or request_id,
+            "turn": max(1, int(turn)),
+            "is_new": bool(is_new_conversation),
+            "previous_request_id": previous_request_id,
+            "trigger_mode": trigger_mode,
+            "merged_messages": max(1, int(merged_messages)),
         },
         "reply": {
             "enabled": reply_config.enabled,
@@ -125,7 +138,7 @@ class WebhookClient:
                 if 200 <= status < 300:
                     return WebhookResult(ok=True, status=status)
                 return WebhookResult(ok=False, status=status, error=f"HTTP {status}")
-        except (TimeoutError, asyncio.TimeoutError):
+        except TimeoutError:
             return WebhookResult(ok=False, status=None, error="请求超时")
         except aiohttp.ClientError as exc:
             return WebhookResult(

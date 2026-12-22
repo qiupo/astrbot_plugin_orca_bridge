@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -38,6 +39,29 @@ def _to_int(value: Any, default: int, *, min_value: int | None = None) -> int:
             result = default
     if min_value is not None and result < min_value:
         return min_value
+    return result
+
+
+def _to_float(
+    value: Any,
+    default: float,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float:
+    if isinstance(value, bool):
+        result = default
+    else:
+        try:
+            result = float(value) if value is not None else default
+        except (TypeError, ValueError):
+            result = default
+    if math.isnan(result):
+        result = default
+    if min_value is not None and result < min_value:
+        result = min_value
+    if max_value is not None and result > max_value:
+        result = max_value
     return result
 
 
@@ -112,13 +136,57 @@ class RouteConfig:
 
 
 @dataclass(frozen=True)
+class SessionConfig:
+    """Configuration for sticky multi-turn chat sessions and burst handling."""
+
+    enabled: bool = True
+    auto_attach_private: bool = True
+    auto_attach_group: bool = False
+    group_require_at: bool = True
+    idle_timeout_minutes: int = 30
+    pass_through_slash_commands: bool = True
+    ack_cooldown_seconds: int = 15
+    coalesce_seconds: float = 0.0
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any] | None) -> SessionConfig:
+        data = raw if isinstance(raw, Mapping) else {}
+        return cls(
+            enabled=_to_bool(data.get("enabled"), True),
+            auto_attach_private=_to_bool(data.get("auto_attach_private"), True),
+            auto_attach_group=_to_bool(data.get("auto_attach_group"), False),
+            group_require_at=_to_bool(data.get("group_require_at"), True),
+            idle_timeout_minutes=_to_int(
+                data.get("idle_timeout_minutes"),
+                30,
+                min_value=0,
+            ),
+            pass_through_slash_commands=_to_bool(
+                data.get("pass_through_slash_commands"),
+                True,
+            ),
+            ack_cooldown_seconds=_to_int(
+                data.get("ack_cooldown_seconds"),
+                15,
+                min_value=0,
+            ),
+            coalesce_seconds=_to_float(
+                data.get("coalesce_seconds"),
+                0.0,
+                min_value=0.0,
+                max_value=30.0,
+            ),
+        )
+
+
+@dataclass(frozen=True)
 class ReplyServerConfig:
     """Configuration for the embedded aiohttp reply server."""
 
     enabled: bool = True
     host: str = "0.0.0.0"
     port: int = 6189
-    public_base_url: str = "http://192.168.123.43:6189"
+    public_base_url: str = ""
     auth_token: str = ""
     require_recent_session: bool = True
     session_ttl_hours: int = 72
@@ -140,7 +208,7 @@ class ReplyServerConfig:
             port = 6189
         public_base_raw = data.get("public_base_url")
         if public_base_raw is None:
-            public_base_url = "http://192.168.123.43:6189"
+            public_base_url = ""
         else:
             public_base_url = str(public_base_raw).strip().rstrip("/")
         return cls(
@@ -168,6 +236,7 @@ class BridgeConfig:
     reject_reply_enabled: bool = False
     reject_reply_message: str = "当前账号无权使用 Orca 桥接功能。"
     routes: tuple[RouteConfig, ...] = ()
+    session: SessionConfig = field(default_factory=SessionConfig)
     reply_server: ReplyServerConfig = field(default_factory=ReplyServerConfig)
 
     @classmethod
@@ -198,6 +267,7 @@ class BridgeConfig:
             reject_reply_enabled=_to_bool(data.get("reject_reply_enabled"), False),
             reject_reply_message=reject_reply_message,
             routes=tuple(routes),
+            session=SessionConfig.from_mapping(data.get("session")),
             reply_server=ReplyServerConfig.from_mapping(data.get("reply_server")),
         )
 

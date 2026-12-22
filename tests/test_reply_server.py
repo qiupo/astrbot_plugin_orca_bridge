@@ -38,18 +38,9 @@ def test_split_text_chunks_smart_boundaries() -> None:
 
 
 @pytest.mark.asyncio
-async def test_reply_server_endpoints_auth_and_chunking(tmp_path: Path) -> None:
+async def test_reply_server_endpoints_auth_chunking_and_lifecycle(tmp_path: Path) -> None:
     now = [1000.0]
     store = SessionStore(tmp_path / "sessions.db", clock=lambda: now[0])
-    store.record(
-        reply_id="req-valid",
-        umo="wechat_native:FriendMessage:u1",
-        route="review",
-        sender_id="u1",
-        platform_name="wechat_native",
-        platform_id="wechat_native",
-        ttl_hours=1,
-    )
     store.record(
         reply_id="req-expired",
         umo="wechat_native:FriendMessage:u2",
@@ -58,9 +49,17 @@ async def test_reply_server_endpoints_auth_and_chunking(tmp_path: Path) -> None:
         platform_name="wechat_native",
         platform_id="wechat_native",
         ttl_hours=1,
+        conversation_id="conv-expired",
     )
-    # Expire req-expired while keeping req-valid alive by recording a newer one after advancing.
     now[0] += 3601.0
+
+    conv, _, _ = store.begin_turn(
+        umo="wechat_native:FriendMessage:u1",
+        sender_id="u1",
+        route="review",
+        request_id="req-valid",
+    )
+    store.mark_ack_sent("wechat_native:FriendMessage:u1", "u1", "review")
     store.record(
         reply_id="req-valid",
         umo="wechat_native:FriendMessage:u1",
@@ -69,6 +68,15 @@ async def test_reply_server_endpoints_auth_and_chunking(tmp_path: Path) -> None:
         platform_name="wechat_native",
         platform_id="wechat_native",
         ttl_hours=2,
+        conversation_id=conv.conversation_id,
+    )
+    store.set_active_session(
+        umo="wechat_native:FriendMessage:u1",
+        sender_id="u1",
+        route="review",
+        platform_name="wechat_native",
+        platform_id="wechat_native",
+        idle_timeout_minutes=10,
     )
 
     sent: list[tuple[str, tuple[str, list[str]]]] = []
@@ -94,6 +102,7 @@ async def test_reply_server_endpoints_auth_and_chunking(tmp_path: Path) -> None:
         send_message=fake_send,
         list_platforms=lambda: [{"name": "wechat_native", "id": "wechat_native"}],
         build_message_chain=lambda txt, imgs: (txt, imgs),
+        get_idle_timeout_minutes=lambda: 15,
     )
     await server.start()
     base = f"http://127.0.0.1:{server.bound_port}"
@@ -108,7 +117,7 @@ async def test_reply_server_endpoints_auth_and_chunking(tmp_path: Path) -> None:
                 assert data == {
                     "ok": True,
                     "plugin": "astrbot_plugin_orca_bridge",
-                    "version": "0.1.0",
+                    "version": "0.2.0",
                     "reply_enabled": True,
                     "platforms": [{"name": "wechat_native", "id": "wechat_native"}],
                 }
@@ -124,7 +133,7 @@ async def test_reply_server_endpoints_auth_and_chunking(tmp_path: Path) -> None:
             ) as resp:
                 assert resp.status == 401
 
-            # 400 invalid JSON / missing fields / invalid image URL
+            # 400 invalid JSON / missing fields / invalid image URL / bad status/end_session types
             async with client.post(
                 f"{base}/reply",
                 headers=headers,
@@ -141,6 +150,18 @@ async def test_reply_server_endpoints_auth_and_chunking(tmp_path: Path) -> None:
                 f"{base}/reply",
                 headers=headers,
                 json={"reply_id": "req-valid", "images": ["ftp://bad"]},
+            ) as resp:
+                assert resp.status == 400
+            async with client.post(
+                f"{base}/reply",
+                headers=headers,
+                json={"reply_id": "req-valid", "text": "hi", "status": 123},
+            ) as resp:
+                assert resp.status == 400
+            async with client.post(
+                f"{base}/reply",
+                headers=headers,
+                json={"reply_id": "req-valid", "text": "hi", "end_session": "yes"},
             ) as resp:
                 assert resp.status == 400
 
@@ -168,7 +189,35 @@ async def test_reply_server_endpoints_auth_and_chunking(tmp_path: Path) -> None:
             ) as resp:
                 assert resp.status == 403
 
-            # 200 valid reply_id with chunking + image attached to last chunk
+            # status="progress" slides active TTL (15m) but does NOT reset ack cooldown
+            now[0] += 5.0
+            async with client.post(
+                f"{base}/reply",
+                headers=headers,
+                json={"reply_id": "req-valid", "text": "处理中", "status": "progress"},
+            ) as resp:
+                assert resp.status == 200
+                body = await resp.json()
+                assert body["ok"] is True
+                assert body["conversation_id"] == conv.conversation_id
+                assert body["session_active"] is True
+            assert (
+                store.get_active_session("wechat_native:FriendMessage:u1", "u1").expires_at
+                == now[0] + 900.0
+            )
+            assert (
+                store.should_send_ack(
+                    "wechat_native:FriendMessage:u1",
+                    "u1",
+                    "review",
+                    cooldown_seconds=15,
+                )
+                is False
+            )
+
+            # Normal reply with chunking + image attached to last chunk resets ack cooldown
+            sent.clear()
+            now[0] += 2.0
             long_text = "第一段很长的消息内容。\n\n第二段也很长的消息内容。\n\n第三段结束。"
             async with client.post(
                 f"{base}/reply",
@@ -184,9 +233,31 @@ async def test_reply_server_endpoints_auth_and_chunking(tmp_path: Path) -> None:
                 assert body["ok"] is True
                 assert body["umo"] == "wechat_native:FriendMessage:u1"
                 assert body["chunks_sent"] >= 2
+                assert body["conversation_id"] == conv.conversation_id
+                assert body["session_active"] is True
                 assert len(sent) == body["chunks_sent"]
                 assert sent[-1][1][1] == ["https://example.invalid/out.png"]
                 assert all(item[1][1] == [] for item in sent[:-1])
+            assert (
+                store.should_send_ack(
+                    "wechat_native:FriendMessage:u1",
+                    "u1",
+                    "review",
+                    cooldown_seconds=15,
+                )
+                is True
+            )
+
+            # end_session=true closes active session
+            async with client.post(
+                f"{base}/reply",
+                headers=headers,
+                json={"reply_id": "req-valid", "text": "已结束", "end_session": True},
+            ) as resp:
+                assert resp.status == 200
+                body = await resp.json()
+                assert body["session_active"] is False
+            assert store.get_active_session("wechat_native:FriendMessage:u1", "u1") is None
 
             # 200 allowed_reply_umos
             sent.clear()
@@ -196,6 +267,9 @@ async def test_reply_server_endpoints_auth_and_chunking(tmp_path: Path) -> None:
                 json={"umo": "wechat_native:FriendMessage:fixed", "text": "主动推送"},
             ) as resp:
                 assert resp.status == 200
+                body = await resp.json()
+                assert body["conversation_id"] == ""
+                assert body["session_active"] is False
                 assert sent == [("wechat_native:FriendMessage:fixed", ("主动推送", []))]
 
             # 404 when platform send returns False
@@ -231,19 +305,18 @@ async def test_reply_server_require_recent_session_false(tmp_path: Path) -> None
         auth_token="tok",
         session_store=store,
         send_message=fake_send,
-        list_platforms=lambda: [],
+        list_platforms=list,
         build_message_chain=lambda txt, imgs: (txt, imgs),
     )
     await server.start()
     try:
-        async with aiohttp.ClientSession() as client:
-            async with client.post(
-                f"http://127.0.0.1:{server.bound_port}/reply",
-                headers={"Authorization": "Bearer tok"},
-                json={"umo": "telegram:FriendMessage:any_user", "text": "hello"},
-            ) as resp:
-                assert resp.status == 200
-                assert sent == [("telegram:FriendMessage:any_user", ("hello", []))]
+        async with aiohttp.ClientSession() as client, client.post(
+            f"http://127.0.0.1:{server.bound_port}/reply",
+            headers={"Authorization": "Bearer tok"},
+            json={"umo": "telegram:FriendMessage:any_user", "text": "hello"},
+        ) as resp:
+            assert resp.status == 200
+            assert sent == [("telegram:FriendMessage:any_user", ("hello", []))]
     finally:
         await server.stop()
         store.close()

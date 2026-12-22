@@ -9,10 +9,14 @@ from typing import Any
 
 from .auth import AuthResult, SenderContext
 from .config import BridgeConfig, RouteConfig
+from .session_store import ActiveSession, ConversationState
 
 _LEADING_MENTIONS_RE = re.compile(r"^(?:@[^\s\u2005]+[\s\u2005]+)+")
 _HEAD_TAIL_RE = re.compile(r"^(\S+)(?:[ \t\r\n\u2005]+(.*))?$", flags=re.DOTALL)
-_SUBCOMMANDS = frozenset({"whoami", "bots", "help"})
+_SUBCOMMANDS = frozenset({"whoami", "bots", "help", "status"})
+_EXIT_ALIASES = frozenset({"exit", "stop", "leave", "quit", "退出"})
+_ATTACH_ALIASES = frozenset({"use", "chat", "switch", "bind", "进入", "切换"})
+_NEW_ALIASES = frozenset({"new", "reset", "新对话", "重置"})
 _COMMAND_PREFIXES = ("/", "／")
 
 
@@ -20,7 +24,7 @@ _COMMAND_PREFIXES = ("/", "／")
 class ParsedCommand:
     """Result of parsing an incoming message against bridge commands and aliases."""
 
-    kind: str  # "whoami" | "bots" | "help" | "forward" | "no_default_route"
+    kind: str
     command: str
     text: str
     raw_text: str
@@ -35,11 +39,8 @@ def _split_head_tail(text: str) -> tuple[str, str]:
     return match.group(1), match.group(2) or ""
 
 
-def _strip_leading_mentions(
-    text: str,
-    *,
-    force_strip: bool,
-) -> str:
+def strip_leading_mentions(text: str, *, force_strip: bool = True) -> str:
+    """Strip leading @mentions from text (always when force_strip or before a prefix)."""
     match = _LEADING_MENTIONS_RE.match(text)
     if not match:
         return text
@@ -47,6 +48,12 @@ def _strip_leading_mentions(
     if force_strip or remainder.startswith(_COMMAND_PREFIXES):
         return remainder
     return text
+
+
+def is_other_slash_command(message_str: str) -> bool:
+    """Return True when text after stripping leading mentions starts with / or ／."""
+    cleaned = strip_leading_mentions((message_str or "").lstrip(), force_strip=True).lstrip()
+    return cleaned.startswith(_COMMAND_PREFIXES)
 
 
 def parse_command(
@@ -59,7 +66,7 @@ def parse_command(
 ) -> ParsedCommand | None:
     """Parse ``/orca`` commands or configured route shortcut aliases.
 
-    Returns ``None`` when the message should not be intercepted by the bridge.
+    Returns ``None`` when the message should not be intercepted as an explicit command.
     """
     text = message_str or ""
     if consumed_wake_prefix and not text.startswith(consumed_wake_prefix):
@@ -68,7 +75,7 @@ def parse_command(
         raw_text = text
 
     working = text.lstrip()
-    working = _strip_leading_mentions(
+    working = strip_leading_mentions(
         working,
         force_strip=has_at_component or allow_bare_orca,
     ).lstrip()
@@ -97,6 +104,64 @@ def parse_command(
                 kind=lower_first,
                 command="orca",
                 text="",
+                raw_text=raw_text,
+            )
+        if not tail and lower_first in _EXIT_ALIASES:
+            return ParsedCommand(
+                kind="exit",
+                command="orca",
+                text="",
+                raw_text=raw_text,
+            )
+        if lower_first in _ATTACH_ALIASES:
+            if not tail:
+                return ParsedCommand(
+                    kind="attach_session",
+                    command="orca",
+                    text="",
+                    raw_text=raw_text,
+                )
+            arg1, remainder = _split_head_tail(tail)
+            matched = config.find_route(arg1)
+            if matched is not None:
+                return ParsedCommand(
+                    kind="attach_session",
+                    command="orca",
+                    text=remainder,
+                    raw_text=raw_text,
+                    route=matched,
+                    requested_target=arg1,
+                )
+            return ParsedCommand(
+                kind="unknown_route",
+                command="orca",
+                text=remainder,
+                raw_text=raw_text,
+                requested_target=arg1,
+            )
+        if lower_first in _NEW_ALIASES:
+            if not tail:
+                return ParsedCommand(
+                    kind="new_session",
+                    command="orca",
+                    text="",
+                    raw_text=raw_text,
+                )
+            arg1, remainder = _split_head_tail(tail)
+            matched = config.find_route(arg1)
+            if matched is not None:
+                return ParsedCommand(
+                    kind="new_session",
+                    command="orca",
+                    text=remainder,
+                    raw_text=raw_text,
+                    route=matched,
+                    requested_target=arg1,
+                )
+            return ParsedCommand(
+                kind="new_session",
+                command="orca",
+                text=tail,
                 raw_text=raw_text,
             )
 
@@ -231,6 +296,37 @@ def has_at_component(event: Any) -> bool:
     return False
 
 
+def _call_or_default(obj: Any, attr: str, default: Any) -> Any:
+    value = getattr(obj, attr, default)
+    if callable(value):
+        try:
+            return value()
+        except TypeError:
+            return default
+    return value
+
+
+def extract_message_id(event: Any) -> str:
+    """Extract platform message ID when exposed by the event, else empty string."""
+    msg_obj = getattr(event, "message_obj", None)
+    msg_id = _safe_str(getattr(msg_obj, "message_id", ""))
+    if msg_id:
+        return msg_id
+    return _safe_str(_call_or_default(event, "get_message_id", ""))
+
+
+def is_bot_mentioned(event: Any, message_str: str = "") -> bool:
+    """Return True when the event explicitly mentions or wakes the bot."""
+    if has_at_component(event):
+        return True
+    get_extra = getattr(event, "get_extra", None)
+    if callable(get_extra) and _safe_str(get_extra("_consumed_wake_prefix", "")):
+        return True
+    if bool(getattr(event, "is_at_or_wake_command", False)):
+        return True
+    return bool(_LEADING_MENTIONS_RE.match((message_str or "").lstrip()))
+
+
 def extract_quote_and_attachments(
     event: Any,
 ) -> tuple[str, list[dict[str, str]]]:
@@ -248,16 +344,6 @@ def extract_quote_and_attachments(
             attachments.append(_extract_attachment_info(comp, kind))
 
     return "\n".join(quote_parts).strip(), attachments
-
-
-def _call_or_default(obj: Any, attr: str, default: Any) -> Any:
-    value = getattr(obj, attr, default)
-    if callable(value):
-        try:
-            return value()
-        except TypeError:
-            return default
-    return value
 
 
 def extract_sender_context(event: Any) -> SenderContext:
@@ -326,16 +412,74 @@ def format_bots_reply(config: BridgeConfig) -> str:
     return "\n".join(lines)
 
 
+def format_session_attached_reply(
+    route_name: str,
+    *,
+    idle_timeout_minutes: int,
+    group_require_at: bool,
+    is_private: bool,
+) -> str:
+    """Format confirmation when a sticky continuous chat session is attached."""
+    if idle_timeout_minutes > 0:
+        timeout_hint = f"空闲 {idle_timeout_minutes} 分钟自动退出"
+    else:
+        timeout_hint = "不自动超时"
+    if not is_private and group_require_at:
+        send_hint = "后续 @机器人 发消息即可继续对话"
+    else:
+        send_hint = "后续直接发消息即可继续对话"
+    return (
+        f"已进入 Orca 连续对话（{route_name}），{send_hint}（{timeout_hint}）。\n"
+        "发送 /orca new 开启新对话，发送 /orca status 查看状态，发送 /orca exit 退出。"
+    )
+
+
+def format_status_reply(
+    active: ActiveSession | None,
+    conversation: ConversationState | None,
+    *,
+    now: float,
+    pending_count: int = 0,
+) -> str:
+    """Format current continuous session and conversation state without secrets."""
+    if active is None:
+        return (
+            "当前未进入 Orca 连续对话。\n"
+            "发送 /orca use <路由名> 或 /<别名> 即可进入。"
+        )
+    if active.expires_at > 0.0:
+        remaining = max(0, int(active.expires_at - now))
+        mins, secs = divmod(remaining, 60)
+        ttl_text = f"约 {mins} 分 {secs} 秒"
+    else:
+        ttl_text = "永不自动超时"
+
+    lines = [
+        "当前 Orca 连续对话状态：",
+        f"- 路由: {active.route}",
+        f"- 剩余有效期: {ttl_text}",
+    ]
+    if conversation is not None:
+        lines.append(f"- 会话 ID: {conversation.conversation_id}")
+        lines.append(f"- 已发送轮次: {conversation.turn_count}")
+    if pending_count > 0:
+        lines.append(f"- 待合并消息: {pending_count} 条")
+    lines.append("提示：发送 /orca new 开启新对话，发送 /orca exit 退出连续对话。")
+    return "\n".join(lines)
+
+
 def format_help_reply() -> str:
     """Format concise usage instructions without leaking routes or secrets."""
-    return "\n".join(
-        [
-            "Orca Bridge 使用说明：",
-            "- /orca <路由名或别名> <消息内容>：转发到指定 Orca Bot",
-            "- /orca <消息内容>：转发到默认路由（或唯一已启用路由）",
-            "- /<别名> <消息内容>：通过路由快捷别名直接触发",
-            "- /orca whoami：查看你自己的 sender_id / platform / umo 与授权状态",
-            "- /orca bots：查看已启用的路由列表（仅白名单用户可用）",
-            "- /orca help：显示本帮助信息",
-        ]
+    return (
+        "Orca Bridge 使用说明：\n"
+        "- /orca <路由名或别名> <消息内容>：转发到指定 Orca Bot\n"
+        "- /orca <消息内容>：转发到默认路由（或唯一已启用路由）\n"
+        "- /<别名> <消息内容>：通过路由快捷别名直接触发（不带内容则进入连续对话）\n"
+        "- /orca use <路由名> [消息]：进入连续对话模式，后续直接发消息即可续聊\n"
+        "- /orca status：查看当前连续对话状态与轮次\n"
+        "- /orca new [路由名] [消息]：开启新对话（重置会话 ID 与轮次）\n"
+        "- /orca exit：退出当前连续对话模式\n"
+        "- /orca whoami：查看你自己的 sender_id / platform / umo 与授权状态\n"
+        "- /orca bots：查看已启用的路由列表（仅白名单用户可用）\n"
+        "- /orca help：显示本帮助信息"
     )

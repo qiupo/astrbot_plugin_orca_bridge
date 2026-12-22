@@ -73,14 +73,17 @@ def check_global_access(config: BridgeConfig, ctx: SenderContext) -> AuthResult:
         ):
             return AuthResult(False, "platform_not_allowed")
 
-    if not ctx.is_private and config.allowed_groups:
-        if not match_scoped_id(
+    if (
+        not ctx.is_private
+        and config.allowed_groups
+        and not match_scoped_id(
             config.allowed_groups,
             ctx.group_id,
             ctx.platform_name,
             ctx.platform_id,
-        ):
-            return AuthResult(False, "group_not_allowed")
+        )
+    ):
+        return AuthResult(False, "group_not_allowed")
 
     if not config.has_any_global_access_rule():
         return AuthResult(False, "empty_whitelist")

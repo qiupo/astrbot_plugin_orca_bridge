@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hmac
-import logging
 import os
 import secrets
 from collections.abc import Awaitable, Callable
@@ -14,10 +13,27 @@ from aiohttp import web
 
 from . import PLUGIN_NAME, PLUGIN_VERSION
 from .config import ReplyServerConfig
-from .session_store import SessionStore
+from .session_store import SessionRecord, SessionStore
 from .webhook import redact_secrets
 
-_DEFAULT_LOGGER = logging.getLogger(PLUGIN_NAME)
+
+class _NullLogger:
+    """No-op fallback logger so core modules avoid importing stdlib logging."""
+
+    def debug(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    def info(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    def warning(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    def error(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+
+_DEFAULT_LOGGER = _NullLogger()
 
 
 def resolve_auth_token(
@@ -62,8 +78,7 @@ def _find_split_point(text: str, max_chars: int) -> int:
     best_sentence = -1
     for punct in ("。", "！", "？", ".", "!", "?"):
         idx = window.rfind(punct)
-        if idx > best_sentence:
-            best_sentence = idx
+        best_sentence = max(best_sentence, idx)
     if best_sentence >= min_pos:
         return best_sentence + 1
 
@@ -109,7 +124,7 @@ def list_loaded_platforms(context: Any) -> list[dict[str, str]]:
             continue
         try:
             meta = meta_fn()
-        except Exception:
+        except Exception:  # noqa: BLE001, S112
             continue
         name = str(getattr(meta, "name", "") or "").strip()
         platform_id = str(getattr(meta, "id", "") or "").strip()
@@ -130,7 +145,8 @@ class ReplyServer:
         send_message: Callable[[str, Any], Awaitable[bool]],
         list_platforms: Callable[[], list[dict[str, str]]],
         build_message_chain: Callable[[str, list[str]], Any],
-        logger: logging.Logger | None = None,
+        get_idle_timeout_minutes: Callable[[], int] | None = None,
+        logger: Any = None,
     ) -> None:
         self._config = config
         self._auth_token = auth_token
@@ -138,7 +154,10 @@ class ReplyServer:
         self._send_message = send_message
         self._list_platforms = list_platforms
         self._build_message_chain = build_message_chain
-        self._logger = logger or _DEFAULT_LOGGER
+        self._get_idle_timeout_minutes = (
+            get_idle_timeout_minutes if get_idle_timeout_minutes is not None else lambda: 30
+        )
+        self._logger = logger if logger is not None else _DEFAULT_LOGGER
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
         self._bound_port: int | None = None
@@ -178,7 +197,7 @@ class ReplyServer:
         if sockets:
             try:
                 self._bound_port = int(sockets[0].getsockname()[1])
-            except Exception:
+            except (OSError, IndexError, ValueError, TypeError):
                 self._bound_port = self._config.port
         else:
             self._bound_port = self._config.port
@@ -207,25 +226,25 @@ class ReplyServer:
         *,
         reply_id: str,
         umo: str,
-    ) -> tuple[str | None, str]:
+    ) -> tuple[str | None, SessionRecord | None, str]:
         allowed_umos = set(self._config.allowed_reply_umos)
 
         if reply_id:
             record = self._session_store.get_by_reply_id(reply_id)
             if record is not None:
                 if umo and umo != record.umo:
-                    return None, "reply_id 与 umo 不匹配"
-                return record.umo, ""
+                    return None, None, "reply_id 与 umo 不匹配"
+                return record.umo, record, ""
             if umo and umo in allowed_umos:
-                return umo, ""
-            return None, "reply_id 不存在或已过期"
+                return umo, None, ""
+            return None, None, "reply_id 不存在或已过期"
 
         if not self._config.require_recent_session:
-            return umo, ""
+            return umo, None, ""
 
         if umo in allowed_umos or self._session_store.has_recent_umo(umo):
-            return umo, ""
-        return None, "目标会话未获得近期授权"
+            return umo, None, ""
+        return None, None, "目标会话未获得近期授权"
 
     async def _handle_health(self, _request: web.Request) -> web.Response:
         return web.json_response(
@@ -247,7 +266,7 @@ class ReplyServer:
 
         try:
             payload = await request.json()
-        except Exception:
+        except (ValueError, UnicodeDecodeError):
             return web.json_response(
                 {"ok": False, "error": "invalid JSON body"},
                 status=400,
@@ -296,13 +315,38 @@ class ReplyServer:
                     )
                 images.append(item.strip())
 
+        raw_status = payload.get("status")
+        if raw_status is None:
+            status = ""
+        elif isinstance(raw_status, str):
+            status = raw_status.strip().lower()
+        else:
+            return web.json_response(
+                {"ok": False, "error": "status must be a string"},
+                status=400,
+            )
+
+        raw_end_session = payload.get("end_session")
+        if raw_end_session is None:
+            end_session = False
+        elif isinstance(raw_end_session, bool):
+            end_session = raw_end_session
+        else:
+            return web.json_response(
+                {"ok": False, "error": "end_session must be a boolean"},
+                status=400,
+            )
+
         if not text and not images:
             return web.json_response(
                 {"ok": False, "error": "text or images is required"},
                 status=400,
             )
 
-        target_umo, auth_error = self._authorize_target(reply_id=reply_id, umo=umo)
+        target_umo, record, auth_error = self._authorize_target(
+            reply_id=reply_id,
+            umo=umo,
+        )
         if not target_umo:
             return web.json_response(
                 {"ok": False, "error": auth_error},
@@ -331,7 +375,7 @@ class ReplyServer:
                     },
                     status=400,
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 safe_err = redact_secrets(
                     f"{type(exc).__name__}: {exc}",
                     (self._auth_token,),
@@ -353,10 +397,37 @@ class ReplyServer:
                 )
             chunks_sent += 1
 
+        sender_id = record.sender_id if record is not None else ""
+        route = record.route if record is not None else ""
+        conversation_id = record.conversation_id if record is not None else ""
+
+        if end_session:
+            self._session_store.clear_active_session(target_umo, sender_id)
+            session_active = False
+        else:
+            self._session_store.touch_active_session(
+                target_umo,
+                sender_id,
+                idle_timeout_minutes=int(self._get_idle_timeout_minutes()),
+            )
+            session_active = self._session_store.has_active_session_for_umo(
+                target_umo,
+                sender_id,
+            )
+
+        if status != "progress":
+            self._session_store.mark_reply_received(
+                umo=target_umo,
+                sender_id=sender_id,
+                route=route,
+            )
+
         return web.json_response(
             {
                 "ok": True,
                 "umo": target_umo,
                 "chunks_sent": chunks_sent,
+                "conversation_id": conversation_id,
+                "session_active": session_active,
             }
         )

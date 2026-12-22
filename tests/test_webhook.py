@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 import pytest
@@ -29,7 +30,7 @@ def _sender() -> SenderContext:
 def test_build_webhook_payload_schema_and_no_auth_token() -> None:
     reply_cfg = ReplyServerConfig(
         enabled=True,
-        public_base_url="http://192.168.123.43:6189",
+        public_base_url="https://bridge.example.invalid:6189",
         auth_token="super-secret-reply-token",
     )
     payload = build_webhook_payload(
@@ -62,9 +63,17 @@ def test_build_webhook_payload_schema_and_no_auth_token() -> None:
             "umo": "qq_1:GroupMessage:g_9",
         },
         "sender": {"id": "u_42", "name": "Owner", "is_admin": True},
+        "conversation": {
+            "id": "req-123",
+            "turn": 1,
+            "is_new": False,
+            "previous_request_id": "",
+            "trigger_mode": "command",
+            "merged_messages": 1,
+        },
         "reply": {
             "enabled": True,
-            "url": "http://192.168.123.43:6189/reply",
+            "url": "https://bridge.example.invalid:6189/reply",
             "reply_id": "req-123",
             "umo": "qq_1:GroupMessage:g_9",
         },
@@ -72,6 +81,33 @@ def test_build_webhook_payload_schema_and_no_auth_token() -> None:
     }
     assert "super-secret-reply-token" not in str(payload)
     assert "auth_token" not in payload["reply"]
+
+    payload_turn = build_webhook_payload(
+        request_id="req-456",
+        route="review",
+        command="review",
+        text="补充一句",
+        raw_text="补充一句",
+        quote_text="",
+        attachments=[],
+        sender_ctx=_sender(),
+        reply_config=reply_cfg,
+        timestamp="2026-12-22T23:05:00+08:00",
+        conversation_id="conv-abc",
+        turn=3,
+        is_new_conversation=False,
+        previous_request_id="req-123",
+        trigger_mode="session",
+        merged_messages=2,
+    )
+    assert payload_turn["conversation"] == {
+        "id": "conv-abc",
+        "turn": 3,
+        "is_new": False,
+        "previous_request_id": "req-123",
+        "trigger_mode": "session",
+        "merged_messages": 2,
+    }
 
 
 def test_redact_secrets_scrubs_urls_and_tokens() -> None:
@@ -126,9 +162,6 @@ async def test_webhook_client_delivery_outcomes(caplog: pytest.LogCaptureFixture
         r_bad = await client.post("ftp://example.invalid/hook", {"x": 1})
         assert r_bad.ok is False
         assert r_bad.status is None
-
-        # Timeout against unreachable/slow endpoint: use a local handler sleeping briefly.
-        import asyncio
 
         async def slow_handler(_request: web.Request) -> web.Response:
             await asyncio.sleep(2.0)

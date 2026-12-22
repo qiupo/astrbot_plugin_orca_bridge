@@ -7,17 +7,17 @@ from orca_bridge.config import BridgeConfig, RouteConfig
 
 
 def _ctx(**overrides) -> SenderContext:
-    defaults = dict(
-        sender_id="12345",
-        sender_name="Owner",
-        platform_name="wechat_native",
-        platform_id="wx_main",
-        is_admin=False,
-        is_private=True,
-        group_id="",
-        session_id="12345",
-        umo="wx_main:FriendMessage:12345",
-    )
+    defaults = {
+        "sender_id": "12345",
+        "sender_name": "Owner",
+        "platform_name": "wechat_native",
+        "platform_id": "wx_main",
+        "is_admin": False,
+        "is_private": True,
+        "group_id": "",
+        "session_id": "12345",
+        "umo": "wx_main:FriendMessage:12345",
+    }
     defaults.update(overrides)
     return SenderContext(**defaults)
 

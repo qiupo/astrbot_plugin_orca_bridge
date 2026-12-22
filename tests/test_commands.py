@@ -1,4 +1,4 @@
-"""Tests for command parsing, alias shortcuts, quote/attachment extraction, and formatters."""
+"""Tests for command parsing, session helpers, quote extraction, and formatters."""
 
 from __future__ import annotations
 
@@ -12,16 +12,23 @@ from conftest import (
     FakeReply,
     FakeVideo,
 )
+
 from orca_bridge.auth import AuthResult, SenderContext
 from orca_bridge.commands import (
+    extract_message_id,
     extract_quote_and_attachments,
     format_bots_reply,
     format_help_reply,
+    format_session_attached_reply,
+    format_status_reply,
     format_whoami_reply,
     has_at_component,
+    is_bot_mentioned,
+    is_other_slash_command,
     parse_command,
 )
 from orca_bridge.config import BridgeConfig
+from orca_bridge.session_store import ActiveSession, ConversationState
 
 
 def _multi_config(*, default_route: str = "") -> BridgeConfig:
@@ -91,9 +98,54 @@ def test_parse_orca_no_default_route_and_subcommands() -> None:
 
     assert parse_command("/orca whoami", cfg).kind == "whoami"
     assert parse_command("/orca bots", cfg).kind == "bots"
+    assert parse_command("/orca status", cfg).kind == "status"
     assert parse_command("/orca help", cfg).kind == "help"
     assert parse_command("/orca", cfg).kind == "help"
     assert parse_command("orca whoami", cfg, allow_bare_orca=True).kind == "whoami"
+
+    for exit_cmd in ("exit", "stop", "leave", "quit", "退出"):
+        parsed = parse_command(f"/orca {exit_cmd}", cfg)
+        assert parsed is not None and parsed.kind == "exit"
+
+
+def test_parse_attach_and_new_session_subcommands() -> None:
+    cfg = _multi_config()
+
+    for attach_cmd in ("use", "chat", "switch", "bind", "进入", "切换"):
+        p_empty = parse_command(f"/orca {attach_cmd}", cfg)
+        assert p_empty is not None and p_empty.kind == "attach_session"
+        assert p_empty.route is None
+        assert p_empty.text == ""
+
+        p_target = parse_command(f"/orca {attach_cmd} review", cfg)
+        assert p_target is not None and p_target.kind == "attach_session"
+        assert p_target.route is not None and p_target.route.name == "review"
+        assert p_target.text == ""
+
+        p_with_text = parse_command(f"/orca {attach_cmd} 运维 查看负载", cfg)
+        assert p_with_text is not None and p_with_text.kind == "attach_session"
+        assert p_with_text.route is not None and p_with_text.route.name == "ops"
+        assert p_with_text.text == "查看负载"
+
+    p_unknown = parse_command("/orca use nonexistent 你好", cfg)
+    assert p_unknown is not None and p_unknown.kind == "unknown_route"
+    assert p_unknown.requested_target == "nonexistent"
+
+    for new_cmd in ("new", "reset", "新对话", "重置"):
+        p_new_empty = parse_command(f"/orca {new_cmd}", cfg)
+        assert p_new_empty is not None and p_new_empty.kind == "new_session"
+        assert p_new_empty.route is None
+        assert p_new_empty.text == ""
+
+        p_new_route = parse_command(f"/orca {new_cmd} ops 重新开始", cfg)
+        assert p_new_route is not None and p_new_route.kind == "new_session"
+        assert p_new_route.route is not None and p_new_route.route.name == "ops"
+        assert p_new_route.text == "重新开始"
+
+        p_new_text = parse_command(f"/orca {new_cmd} 换个话题聊", cfg)
+        assert p_new_text is not None and p_new_text.kind == "new_session"
+        assert p_new_text.route is None
+        assert p_new_text.text == "换个话题聊"
 
 
 def test_parse_shortcut_aliases_prefixes_and_mentions() -> None:
@@ -106,7 +158,7 @@ def test_parse_shortcut_aliases_prefixes_and_mentions() -> None:
     assert p1.text == "第一行\n第二行"
 
     p2 = parse_command("／复盘 全角斜杠", cfg)
-    assert p2 is not None and p2.route.name == "review"
+    assert p2 is not None and p2.kind == "forward"
     assert p2.text == "全角斜杠"
 
     p3 = parse_command("@BotName /复盘 带提及", cfg)
@@ -122,6 +174,27 @@ def test_parse_shortcut_aliases_prefixes_and_mentions() -> None:
     assert parse_command("orca 普通聊天", cfg) is None
 
 
+def test_session_helper_predicates() -> None:
+    assert is_other_slash_command("/help") is True
+    assert is_other_slash_command("／reset") is True
+    assert is_other_slash_command("@Bot /stats") is True
+    assert is_other_slash_command("继续刚才的任务") is False
+
+    ev_plain = FakeEvent("普通消息", message_id="msg-1")
+    assert extract_message_id(ev_plain) == "msg-1"
+    assert is_bot_mentioned(ev_plain, "普通消息") is False
+    assert is_bot_mentioned(ev_plain, "@Bot 你好") is True
+
+    ev_at = FakeEvent("你好", messages=[FakeAt(qq="bot_1")])
+    assert is_bot_mentioned(ev_at, "你好") is True
+
+    ev_wake = FakeEvent("你好", extras={"_consumed_wake_prefix": "@Bot"})
+    assert is_bot_mentioned(ev_wake, "你好") is True
+
+    ev_flag = FakeEvent("你好", is_at_or_wake_command=True)
+    assert is_bot_mentioned(ev_flag, "你好") is True
+
+
 def test_extract_quote_and_attachments_without_touching_file_property() -> None:
     event = FakeEvent(
         "/复盘 看附件",
@@ -130,7 +203,11 @@ def test_extract_quote_and_attachments_without_touching_file_property() -> None:
             FakeReply(id="m1", message_str=""),
             FakeReply(id="m2", chain=[FakePlain("引用的"), FakePlain("内容")]),
             FakeImage(url="https://example.invalid/img.png"),
-            FakeFile(name="report.pdf", file_="/tmp/report.pdf", url="https://example.invalid/report.pdf"),
+            FakeFile(
+                name="report.pdf",
+                file_="/tmp/report.pdf",
+                url="https://example.invalid/report.pdf",
+            ),
             FakeVideo(url="https://example.invalid/clip.mp4"),
             FakeRecord(path="/tmp/voice.wav"),
         ],
@@ -175,6 +252,55 @@ def test_formatters_never_leak_urls_or_secrets() -> None:
     assert "token=" not in bots
     assert "http" not in bots
 
+    attached_priv = format_session_attached_reply(
+        "review",
+        idle_timeout_minutes=30,
+        group_require_at=True,
+        is_private=True,
+    )
+    assert "review" in attached_priv
+    assert "直接发消息" in attached_priv
+    assert "30 分钟" in attached_priv
+
+    attached_grp = format_session_attached_reply(
+        "review",
+        idle_timeout_minutes=0,
+        group_require_at=True,
+        is_private=False,
+    )
+    assert "@机器人" in attached_grp
+    assert "不自动超时" in attached_grp
+
+    assert "未进入" in format_status_reply(None, None, now=100.0)
+    active = ActiveSession(
+        umo="wx_1:FriendMessage:u_1",
+        sender_id="u_1",
+        route="review",
+        platform_name="wechat_native",
+        platform_id="wx_1",
+        created_at=100.0,
+        updated_at=100.0,
+        expires_at=250.0,
+    )
+    conv = ConversationState(
+        umo="wx_1:FriendMessage:u_1",
+        sender_id="u_1",
+        route="review",
+        conversation_id="conv-xyz",
+        turn_count=3,
+        last_request_id="req-3",
+        last_ack_at=120.0,
+        last_reply_at=110.0,
+        updated_at=120.0,
+    )
+    status_text = format_status_reply(active, conv, now=130.0, pending_count=2)
+    assert "review" in status_text
+    assert "conv-xyz" in status_text
+    assert "3" in status_text
+    assert "2 条" in status_text
+    assert "2 分 0 秒" in status_text
+
     help_text = format_help_reply()
-    assert "/orca whoami" in help_text
+    for token in ("/orca whoami", "/orca use", "/orca status", "/orca new", "/orca exit"):
+        assert token in help_text
     assert "secret.example.invalid" not in help_text

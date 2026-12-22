@@ -72,6 +72,7 @@
                         "description": "Orca Webhook URL",
                         "hint": "接收 POST JSON payload 的目标地址（仅支持 http:// 或 https://）。插件不会在日志或聊天回复中输出此地址。",
                         "type": "string",
+                        "secret": true,
                         "default": ""
                     },
                     "aliases": {
@@ -82,7 +83,7 @@
                     },
                     "ack_message": {
                         "description": "即时确认提示文案",
-                        "hint": "转发成功后立即回复给用户，支持 {route} 占位符；留空则不发送确认提示。",
+                        "hint": "转发成功后回复给用户，支持 {route}、{turn}、{conversation_id} 占位符；留空则不发送确认提示。",
                         "type": "string",
                         "default": "已转发给 Orca（{route}），处理完成后会回复到这里。"
                     },
@@ -99,6 +100,61 @@
                         "default": []
                     }
                 }
+            }
+        }
+    },
+    "session": {
+        "description": "连续对话会话配置",
+        "hint": "将 Orca 会话框搬到聊天窗口：进入路由后可连续直接发消息、连发合并防抖、抑制刷屏确认并支持随时 /orca new 或 /orca exit。",
+        "type": "object",
+        "items": {
+            "enabled": {
+                "description": "启用连续对话会话模式",
+                "hint": "开启后支持 /orca use <路由> 或私聊/群聊自动附着会话，后续消息无需重复输入指令前缀。",
+                "type": "bool",
+                "default": true
+            },
+            "auto_attach_private": {
+                "description": "私聊触发路由后自动保持连续对话",
+                "hint": "私聊中通过 /orca 或 /<别名> 触发某路由后，后续普通消息自动续发到该路由。",
+                "type": "bool",
+                "default": true
+            },
+            "auto_attach_group": {
+                "description": "群聊触发路由后自动保持连续对话",
+                "hint": "默认关闭以避免影响群聊；开启后建议保持群聊需 @机器人 触发。",
+                "type": "bool",
+                "default": false
+            },
+            "group_require_at": {
+                "description": "群聊连续对话需 @机器人 才转发",
+                "hint": "仅对群聊中的连续会话消息生效，显式 /orca 与 /<别名> 指令不受限制。",
+                "type": "bool",
+                "default": true
+            },
+            "idle_timeout_minutes": {
+                "description": "连续对话空闲超时（分钟）",
+                "hint": "超时无收发消息会自动退出连续对话；设为 0 表示永不自动超时。",
+                "type": "int",
+                "default": 30
+            },
+            "pass_through_slash_commands": {
+                "description": "连续对话中放行其他 / 指令给 AstrBot",
+                "hint": "例如 /help、/reset 等非 Orca 插件指令不会误转发给 Orca。",
+                "type": "bool",
+                "default": true
+            },
+            "ack_cooldown_seconds": {
+                "description": "连续触发时的确认文案冷却时间（秒）",
+                "hint": "连续发送多条消息时避免确认文案刷屏；收到 Orca 回发后自动重置冷却，0 表示每次都回复。",
+                "type": "int",
+                "default": 15
+            },
+            "coalesce_seconds": {
+                "description": "连续消息合并防抖窗口（秒）",
+                "hint": "0 表示立即按到达顺序串行转发；建议设为 1.5~3.0 将短时间内的连发消息合并为一次 Webhook（上限 30 秒）。",
+                "type": "float",
+                "default": 0.0
             }
         }
     },
@@ -127,14 +183,15 @@
             },
             "public_base_url": {
                 "description": "对外可访问基础 URL",
-                "hint": "写入 Webhook payload 的 reply.url 字段（会自动拼接 /reply），不要包含末尾斜杠。",
+                "hint": "写入 Webhook payload 的 reply.url 字段（会自动拼接 /reply），不要包含末尾斜杠。例如 http://127.0.0.1:6189 或 http://your-host:6189；留空则仅使用 reply_id/主动推送。",
                 "type": "string",
-                "default": "http://192.168.123.43:6189"
+                "default": ""
             },
             "auth_token": {
                 "description": "回发鉴权 Bearer Token",
                 "hint": "留空时会自动在插件数据目录生成 0600 权限的 reply_token.txt 保存 32 字节随机密钥；绝对不会写入 Webhook payload 或日志。",
                 "type": "string",
+                "secret": true,
                 "default": ""
             },
             "require_recent_session": {
