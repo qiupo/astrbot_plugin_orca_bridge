@@ -20,7 +20,7 @@ def test_metadata_yaml_valid() -> None:
     assert data["display_name"] == "Orca Bridge"
     assert data["short_desc"]
     assert data["desc"]
-    assert data["version"] == "0.2.0"
+    assert data["version"] == "0.3.0"
     assert data["author"] == "qiupo"
     assert data["category"] == "integration"
     assert isinstance(data["tags"], list) and "orca" in data["tags"]
@@ -103,6 +103,19 @@ def test_conf_schema_valid_structure_and_defaults() -> None:
     assert items["session_ttl_hours"]["default"] == 72
     assert items["allowed_reply_umos"]["default"] == []
     assert items["max_chunk_chars"]["default"] == 1500
+    assert items["chunk_delay_seconds"]["default"] == 0.5
+    assert items["max_chunks_per_request"]["default"] == 6
+
+    push_targets = items["push_targets"]
+    assert push_targets["type"] == "template_list"
+    assert push_targets["default"] == []
+    target_tmpl = push_targets["templates"]["push_target"]
+    assert target_tmpl["name"] == "主动推送目标"
+    for item_key in ("name", "umo", "enabled", "note"):
+        assert item_key in target_tmpl["items"]
+        assert target_tmpl["items"][item_key].get("description")
+        assert target_tmpl["items"][item_key].get("hint")
+    assert target_tmpl["items"]["enabled"]["default"] is True
 
 
 def test_bridge_config_parsing_and_normalization() -> None:
@@ -146,6 +159,35 @@ def test_bridge_config_parsing_and_normalization() -> None:
                 "public_base_url": "http://example.invalid:6189///",
                 "session_ttl_hours": -5,
                 "max_chunk_chars": 10,
+                "chunk_delay_seconds": 9.9,
+                "max_chunks_per_request": 99,
+                "allowed_reply_umos": ["wechat_native:FriendMessage:legacy"],
+                "push_targets": [
+                    "bad-entry",
+                    {"name": "   ", "umo": "wechat_native:FriendMessage:empty"},
+                    {
+                        "name": " daily_group ",
+                        "umo": "wechat_native:GroupMessage:account-demo|group|10001%40chatroom",
+                        "enabled": True,
+                        "note": "每日摘要",
+                    },
+                    {
+                        "name": "DAILY_GROUP",
+                        "umo": "wechat_native:GroupMessage:account-demo|group|99999%40chatroom",
+                        "enabled": True,
+                    },
+                    {
+                        "name": "muted",
+                        "umo": "wechat_native:FriendMessage:account-demo|private|u_muted",
+                        "enabled": False,
+                        "note": "暂停",
+                    },
+                    {
+                        "name": "no_umo",
+                        "umo": "",
+                        "enabled": True,
+                    },
+                ],
             },
         }
     )
@@ -176,6 +218,33 @@ def test_bridge_config_parsing_and_normalization() -> None:
     assert cfg.reply_server.reply_url == "http://example.invalid:6189/reply"
     assert cfg.reply_server.session_ttl_hours == 1
     assert cfg.reply_server.max_chunk_chars == 100
+    assert cfg.reply_server.chunk_delay_seconds == 5.0
+    assert cfg.reply_server.max_chunks_per_request == 20
+    assert [t.name for t in cfg.reply_server.push_targets] == [
+        "daily_group",
+        "muted",
+        "no_umo",
+    ]
+    assert cfg.reply_server.enabled_push_target_names() == ["daily_group"]
+    assert cfg.reply_server.find_push_target("DAILY_GROUP") is not None
+    assert cfg.reply_server.find_push_target("muted") is None
+    assert cfg.reply_server.find_push_target("muted", include_disabled=True) is not None
+    assert cfg.reply_server.find_push_target("no_umo") is None
+    assert cfg.reply_server.all_allowed_push_umos() == {
+        "wechat_native:FriendMessage:legacy",
+        "wechat_native:GroupMessage:account-demo|group|10001%40chatroom",
+    }
+
+    low_cfg = BridgeConfig.from_mapping(
+        {
+            "reply_server": {
+                "chunk_delay_seconds": -1.0,
+                "max_chunks_per_request": 0,
+            }
+        }
+    )
+    assert low_cfg.reply_server.chunk_delay_seconds == 0.0
+    assert low_cfg.reply_server.max_chunks_per_request == 1
 
 
 def test_session_config_defaults_and_float_guards() -> None:

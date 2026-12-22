@@ -13,7 +13,8 @@ from .session_store import ActiveSession, ConversationState
 
 _LEADING_MENTIONS_RE = re.compile(r"^(?:@[^\s\u2005]+[\s\u2005]+)+")
 _HEAD_TAIL_RE = re.compile(r"^(\S+)(?:[ \t\r\n\u2005]+(.*))?$", flags=re.DOTALL)
-_SUBCOMMANDS = frozenset({"whoami", "bots", "help", "status"})
+_SUBCOMMANDS = frozenset({"whoami", "bots", "targets", "help", "status"})
+_WHOAMI_ALIASES = frozenset({"whoami", "id", "umo"})
 _EXIT_ALIASES = frozenset({"exit", "stop", "leave", "quit", "退出"})
 _ATTACH_ALIASES = frozenset({"use", "chat", "switch", "bind", "进入", "切换"})
 _NEW_ALIASES = frozenset({"new", "reset", "新对话", "重置"})
@@ -99,6 +100,13 @@ def parse_command(
             )
         first_word, tail = _split_head_tail(rest)
         lower_first = first_word.lower()
+        if not tail and lower_first in _WHOAMI_ALIASES:
+            return ParsedCommand(
+                kind="whoami",
+                command="orca",
+                text="",
+                raw_text=raw_text,
+            )
         if not tail and lower_first in _SUBCOMMANDS:
             return ParsedCommand(
                 kind=lower_first,
@@ -370,6 +378,35 @@ def extract_sender_context(event: Any) -> SenderContext:
     )
 
 
+def derive_group_push_umo(umo: str) -> str:
+    """Derive a 3-segment group push UMO for pipe-delimited GroupMessage sessions."""
+    raw = str(umo or "").strip()
+    if not raw:
+        return ""
+    parts = raw.split(":", 2)
+    if len(parts) != 3 or parts[1] != "GroupMessage":
+        return ""
+    platform_id, msg_type, session_id = parts
+    segments = session_id.split("|")
+    if len(segments) not in {3, 4} or segments[1] != "group" or not segments[2]:
+        return ""
+    base_session = "|".join(segments[:3])
+    return f"{platform_id}:{msg_type}:{base_session}"
+
+
+def _infer_target_chat_type(umo: str) -> str:
+    raw = str(umo or "").strip()
+    parts = raw.split(":", 2)
+    if len(parts) != 3:
+        return "未知"
+    msg_type = parts[1]
+    if msg_type == "GroupMessage":
+        return "群聊"
+    if msg_type == "FriendMessage":
+        return "私聊"
+    return "未知"
+
+
 def format_whoami_reply(ctx: SenderContext, auth: AuthResult) -> str:
     """Format caller-only identity info for allowlist onboarding (zero secrets)."""
     status_label = "已授权" if auth.allowed else f"未授权（{auth.reason}）"
@@ -384,10 +421,35 @@ def format_whoami_reply(ctx: SenderContext, auth: AuthResult) -> str:
         f"- platform_name: {ctx.platform_name or '(空)'}",
         f"- platform_id: {ctx.platform_id or '(空)'}",
         f"- umo: {ctx.umo or '(空)'}",
-        f"- 白名单状态: {status_label}",
     ]
+    if not ctx.is_private:
+        recommended_group_umo = derive_group_push_umo(ctx.umo)
+        if recommended_group_umo:
+            lines.append(f"- 群推送推荐 UMO（3段）：{recommended_group_umo}")
+    lines.append(f"- 白名单状态: {status_label}")
     if suggested:
         lines.append(f"- 推荐白名单条目: {suggested}")
+    return "\n".join(lines)
+
+
+def format_targets_reply(config: BridgeConfig) -> str:
+    """Format configured push targets without exposing raw UMOs or secrets."""
+    targets = config.reply_server.push_targets
+    legacy_count = len(config.reply_server.allowed_reply_umos)
+    if not targets:
+        msg = "当前尚未配置任何命名推送目标（reply_server.push_targets）。请在 AstrBot WebUI 中添加。"
+        if legacy_count:
+            msg += f"\n另有 {legacy_count} 条兼容白名单 UMO（allowed_reply_umos，已隐藏）。"
+        return msg
+
+    lines = ["已配置的命名推送目标："]
+    for target in targets:
+        status_label = "启用" if (target.enabled and target.umo) else "已禁用"
+        type_label = _infer_target_chat_type(target.umo)
+        note_text = f" - {target.note}" if target.note else ""
+        lines.append(f"- {target.name} [{status_label} | {type_label}]{note_text}")
+    if legacy_count:
+        lines.append(f"（另有 {legacy_count} 条兼容白名单 UMO 已隐藏）")
     return "\n".join(lines)
 
 
@@ -479,7 +541,8 @@ def format_help_reply() -> str:
         "- /orca status：查看当前连续对话状态与轮次\n"
         "- /orca new [路由名] [消息]：开启新对话（重置会话 ID 与轮次）\n"
         "- /orca exit：退出当前连续对话模式\n"
-        "- /orca whoami：查看你自己的 sender_id / platform / umo 与授权状态\n"
+        "- /orca whoami（或 /orca id、/orca umo）：查看身份与 umo（群聊附带 3 段推荐推送 UMO）\n"
         "- /orca bots：查看已启用的路由列表（仅白名单用户可用）\n"
+        "- /orca targets：查看已配置的命名推送目标（仅白名单用户可用，不显示完整 UMO）\n"
         "- /orca help：显示本帮助信息"
     )

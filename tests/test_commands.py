@@ -15,12 +15,14 @@ from conftest import (
 
 from orca_bridge.auth import AuthResult, SenderContext
 from orca_bridge.commands import (
+    derive_group_push_umo,
     extract_message_id,
     extract_quote_and_attachments,
     format_bots_reply,
     format_help_reply,
     format_session_attached_reply,
     format_status_reply,
+    format_targets_reply,
     format_whoami_reply,
     has_at_component,
     is_bot_mentioned,
@@ -97,11 +99,16 @@ def test_parse_orca_no_default_route_and_subcommands() -> None:
     assert p_no.requested_target == "随便说点什么"
 
     assert parse_command("/orca whoami", cfg).kind == "whoami"
+    assert parse_command("/orca id", cfg).kind == "whoami"
+    assert parse_command("/orca umo", cfg).kind == "whoami"
     assert parse_command("/orca bots", cfg).kind == "bots"
+    assert parse_command("/orca targets", cfg).kind == "targets"
     assert parse_command("/orca status", cfg).kind == "status"
     assert parse_command("/orca help", cfg).kind == "help"
     assert parse_command("/orca", cfg).kind == "help"
     assert parse_command("orca whoami", cfg, allow_bare_orca=True).kind == "whoami"
+    assert parse_command("orca id", cfg, allow_bare_orca=True).kind == "whoami"
+    assert parse_command("orca targets", cfg, allow_bare_orca=True).kind == "targets"
 
     for exit_cmd in ("exit", "stop", "leave", "quit", "退出"):
         parsed = parse_command(f"/orca {exit_cmd}", cfg)
@@ -223,6 +230,67 @@ def test_extract_quote_and_attachments_without_touching_file_property() -> None:
     ]
 
 
+def test_derive_group_push_umo_and_targets_formatter() -> None:
+    grp_4seg = "wechat_native:GroupMessage:account-demo|group|123456%40chatroom|wxid_member"
+    grp_3seg = "wechat_native:GroupMessage:account-demo|group|123456%40chatroom"
+    priv_umo = "wechat_native:FriendMessage:account-demo|private|wxid_owner"
+    assert derive_group_push_umo(grp_4seg) == grp_3seg
+    assert derive_group_push_umo(grp_3seg) == grp_3seg
+    assert derive_group_push_umo(priv_umo) == ""
+    assert derive_group_push_umo("qq_official:GroupMessage:plain_group_id") == ""
+
+    grp_ctx = SenderContext(
+        sender_id="wxid_member",
+        sender_name="Bob",
+        platform_name="wechat_native",
+        platform_id="wechat_native",
+        is_admin=False,
+        is_private=False,
+        group_id="123456@chatroom",
+        session_id="account-demo|group|123456%40chatroom|wxid_member",
+        umo=grp_4seg,
+    )
+    whoami_grp = format_whoami_reply(grp_ctx, AuthResult(True, "allowed_user"))
+    assert f"群推送推荐 UMO（3段）：{grp_3seg}" in whoami_grp
+
+    empty_cfg = BridgeConfig.from_mapping(
+        {"reply_server": {"allowed_reply_umos": [priv_umo]}}
+    )
+    empty_text = format_targets_reply(empty_cfg)
+    assert "尚未配置" in empty_text
+    assert "1 条兼容白名单 UMO" in empty_text
+    assert priv_umo not in empty_text
+
+    cfg_with_targets = BridgeConfig.from_mapping(
+        {
+            "reply_server": {
+                "allowed_reply_umos": [priv_umo],
+                "push_targets": [
+                    {
+                        "name": "daily_group",
+                        "umo": grp_3seg,
+                        "enabled": True,
+                        "note": "每日摘要",
+                    },
+                    {
+                        "name": "owner_dm",
+                        "umo": priv_umo,
+                        "enabled": False,
+                        "note": "临时停用",
+                    },
+                ],
+            }
+        }
+    )
+    targets_text = format_targets_reply(cfg_with_targets)
+    assert "daily_group [启用 | 群聊] - 每日摘要" in targets_text
+    assert "owner_dm [已禁用 | 私聊] - 临时停用" in targets_text
+    assert grp_3seg not in targets_text
+    assert priv_umo not in targets_text
+    assert "123456%40chatroom" not in targets_text
+    assert "wxid_owner" not in targets_text
+
+
 def test_formatters_never_leak_urls_or_secrets() -> None:
     cfg = _multi_config(default_route="review")
     ctx = SenderContext(
@@ -301,6 +369,15 @@ def test_formatters_never_leak_urls_or_secrets() -> None:
     assert "2 分 0 秒" in status_text
 
     help_text = format_help_reply()
-    for token in ("/orca whoami", "/orca use", "/orca status", "/orca new", "/orca exit"):
+    for token in (
+        "/orca whoami",
+        "/orca id",
+        "/orca umo",
+        "/orca targets",
+        "/orca use",
+        "/orca status",
+        "/orca new",
+        "/orca exit",
+    ):
         assert token in help_text
     assert "secret.example.invalid" not in help_text

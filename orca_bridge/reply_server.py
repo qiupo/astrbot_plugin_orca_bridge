@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import os
 import secrets
@@ -134,7 +135,7 @@ def list_loaded_platforms(context: Any) -> list[dict[str, str]]:
 
 
 class ReplyServer:
-    """Lightweight aiohttp server implementing GET /health and POST /reply."""
+    """Lightweight aiohttp server implementing GET /health, POST /reply, and POST /push."""
 
     def __init__(
         self,
@@ -146,6 +147,7 @@ class ReplyServer:
         list_platforms: Callable[[], list[dict[str, str]]],
         build_message_chain: Callable[[str, list[str]], Any],
         get_idle_timeout_minutes: Callable[[], int] | None = None,
+        sleep: Callable[[float], Awaitable[None]] | None = None,
         logger: Any = None,
     ) -> None:
         self._config = config
@@ -157,6 +159,7 @@ class ReplyServer:
         self._get_idle_timeout_minutes = (
             get_idle_timeout_minutes if get_idle_timeout_minutes is not None else lambda: 30
         )
+        self._sleep = sleep if sleep is not None else asyncio.sleep
         self._logger = logger if logger is not None else _DEFAULT_LOGGER
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
@@ -170,6 +173,7 @@ class ReplyServer:
         app = web.Application(client_max_size=2 * 1024 * 1024)
         app.router.add_get("/health", self._handle_health)
         app.router.add_post("/reply", self._handle_reply)
+        app.router.add_post("/push", self._handle_push)
         return app
 
     async def start(self) -> None:
@@ -221,13 +225,28 @@ class ReplyServer:
             return False
         return hmac.compare_digest(provided, self._auth_token)
 
+    def _resolve_named_target(
+        self,
+        *,
+        target: str,
+        umo: str,
+    ) -> tuple[str | None, str, int, str]:
+        entry = self._config.find_push_target(target, include_disabled=True)
+        if entry is None:
+            return None, "", 404, "push target not found"
+        if not entry.enabled or not entry.umo:
+            return None, "", 403, "push target is disabled"
+        if umo and umo != entry.umo:
+            return None, "", 403, "target 与 umo 不匹配"
+        return entry.umo, entry.name, 200, ""
+
     def _authorize_target(
         self,
         *,
         reply_id: str,
         umo: str,
     ) -> tuple[str | None, SessionRecord | None, str]:
-        allowed_umos = set(self._config.allowed_reply_umos)
+        allowed_umos = self._config.all_allowed_push_umos()
 
         if reply_id:
             record = self._session_store.get_by_reply_id(reply_id)
@@ -246,20 +265,12 @@ class ReplyServer:
             return umo, None, ""
         return None, None, "目标会话未获得近期授权"
 
-    async def _handle_health(self, _request: web.Request) -> web.Response:
-        return web.json_response(
-            {
-                "ok": True,
-                "plugin": PLUGIN_NAME,
-                "version": PLUGIN_VERSION,
-                "reply_enabled": self._config.enabled,
-                "platforms": self._list_platforms(),
-            }
-        )
-
-    async def _handle_reply(self, request: web.Request) -> web.Response:
+    async def _parse_json_object(
+        self,
+        request: web.Request,
+    ) -> tuple[dict[str, Any] | None, web.Response | None]:
         if not self._verify_bearer(request):
-            return web.json_response(
+            return None, web.json_response(
                 {"ok": False, "error": "unauthorized"},
                 status=401,
             )
@@ -267,32 +278,29 @@ class ReplyServer:
         try:
             payload = await request.json()
         except (ValueError, UnicodeDecodeError):
-            return web.json_response(
+            return None, web.json_response(
                 {"ok": False, "error": "invalid JSON body"},
                 status=400,
             )
 
         if not isinstance(payload, dict):
-            return web.json_response(
+            return None, web.json_response(
                 {"ok": False, "error": "JSON body must be an object"},
                 status=400,
             )
+        return payload, None
 
-        reply_id = str(payload.get("reply_id") or "").strip()
-        umo = str(payload.get("umo") or "").strip()
-        if not reply_id and not umo:
-            return web.json_response(
-                {"ok": False, "error": "reply_id or umo is required"},
-                status=400,
-            )
-
+    def _parse_content_fields(
+        self,
+        payload: dict[str, Any],
+    ) -> tuple[str, list[str], web.Response | None]:
         raw_text = payload.get("text")
         if raw_text is None:
             text = ""
         elif isinstance(raw_text, str):
             text = raw_text.strip()
         else:
-            return web.json_response(
+            return "", [], web.json_response(
                 {"ok": False, "error": "text must be a string"},
                 status=400,
             )
@@ -301,7 +309,7 @@ class ReplyServer:
         images: list[str] = []
         if raw_images is not None:
             if not isinstance(raw_images, list):
-                return web.json_response(
+                return "", [], web.json_response(
                     {"ok": False, "error": "images must be a list of HTTP(S) URLs"},
                     status=400,
                 )
@@ -309,11 +317,200 @@ class ReplyServer:
                 if not isinstance(item, str) or not item.strip().startswith(
                     ("http://", "https://")
                 ):
-                    return web.json_response(
+                    return "", [], web.json_response(
                         {"ok": False, "error": "invalid image URL"},
                         status=400,
                     )
                 images.append(item.strip())
+
+        if not text and not images:
+            return "", [], web.json_response(
+                {"ok": False, "error": "text or images is required"},
+                status=400,
+            )
+        return text, images, None
+
+    def _parse_optional_str(
+        self,
+        payload: dict[str, Any],
+        field_name: str,
+    ) -> tuple[str, web.Response | None]:
+        raw = payload.get(field_name)
+        if raw is None:
+            return "", None
+        if isinstance(raw, str):
+            return raw.strip(), None
+        return "", web.json_response(
+            {"ok": False, "error": f"{field_name} must be a string"},
+            status=400,
+        )
+
+    async def _deliver_chunks(
+        self,
+        target_umo: str,
+        text: str,
+        images: list[str],
+    ) -> tuple[int, int, web.Response | None]:
+        chunks = split_text_chunks(text, self._config.max_chunk_chars)
+        chunks_required = len(chunks) + len(images)
+        if chunks_required > self._config.max_chunks_per_request:
+            return 0, chunks_required, web.json_response(
+                {
+                    "ok": False,
+                    "error": "too_many_chunks",
+                    "chunks_required": chunks_required,
+                    "max_chunks_per_request": self._config.max_chunks_per_request,
+                },
+                status=400,
+            )
+
+        messages_to_send: list[tuple[str, list[str]]] = []
+        if chunks:
+            for idx, chunk in enumerate(chunks):
+                chunk_images = images if idx == len(chunks) - 1 else []
+                messages_to_send.append((chunk, chunk_images))
+        else:
+            messages_to_send.append(("", images))
+
+        chunks_sent = 0
+        delay = float(self._config.chunk_delay_seconds)
+        last_idx = len(messages_to_send) - 1
+        for idx, (chunk_text, chunk_images) in enumerate(messages_to_send):
+            chain = self._build_message_chain(chunk_text, chunk_images)
+            try:
+                sent = await self._send_message(target_umo, chain)
+            except ValueError as exc:
+                return chunks_sent, chunks_required, web.json_response(
+                    {
+                        "ok": False,
+                        "error": redact_secrets(str(exc), (self._auth_token,)),
+                    },
+                    status=400,
+                )
+            except Exception as exc:  # noqa: BLE001
+                safe_err = redact_secrets(
+                    f"{type(exc).__name__}: {exc}",
+                    (self._auth_token,),
+                )
+                self._logger.error(
+                    "Reply delivery failed for umo=%s: %s",
+                    target_umo,
+                    safe_err,
+                )
+                return chunks_sent, chunks_required, web.json_response(
+                    {"ok": False, "error": "delivery failed"},
+                    status=502,
+                )
+
+            if sent is False:
+                return chunks_sent, chunks_required, web.json_response(
+                    {"ok": False, "error": "platform for target umo not found"},
+                    status=404,
+                )
+            chunks_sent += 1
+            if idx < last_idx and delay > 0.0:
+                await self._sleep(delay)
+
+        return chunks_sent, chunks_required, None
+
+    async def _handle_health(self, _request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "ok": True,
+                "plugin": PLUGIN_NAME,
+                "version": PLUGIN_VERSION,
+                "reply_enabled": self._config.enabled,
+                "push_targets": self._config.enabled_push_target_names(),
+                "platforms": self._list_platforms(),
+            }
+        )
+
+    async def _handle_push(self, request: web.Request) -> web.Response:
+        payload, err_resp = await self._parse_json_object(request)
+        if err_resp is not None or payload is None:
+            return err_resp  # type: ignore[return-value]
+
+        if payload.get("reply_id") is not None:
+            return web.json_response(
+                {"ok": False, "error": "reply_id is not allowed on /push"},
+                status=400,
+            )
+
+        target, err_resp = self._parse_optional_str(payload, "target")
+        if err_resp is not None:
+            return err_resp
+        umo, err_resp = self._parse_optional_str(payload, "umo")
+        if err_resp is not None:
+            return err_resp
+        if not target and not umo:
+            return web.json_response(
+                {"ok": False, "error": "target or umo is required"},
+                status=400,
+            )
+
+        text, images, err_resp = self._parse_content_fields(payload)
+        if err_resp is not None:
+            return err_resp
+
+        resolved_target = ""
+        if target:
+            target_umo, resolved_target, status_code, error_msg = (
+                self._resolve_named_target(target=target, umo=umo)
+            )
+            if not target_umo:
+                return web.json_response(
+                    {"ok": False, "error": error_msg},
+                    status=status_code,
+                )
+        else:
+            if umo not in self._config.all_allowed_push_umos():
+                return web.json_response(
+                    {"ok": False, "error": "目标会话未在主动推送白名单中"},
+                    status=403,
+                )
+            target_umo = umo
+
+        chunks_sent, parts_sent, err_resp = await self._deliver_chunks(
+            target_umo,
+            text,
+            images,
+        )
+        if err_resp is not None:
+            return err_resp
+
+        return web.json_response(
+            {
+                "ok": True,
+                "target": resolved_target,
+                "umo": target_umo,
+                "chunks_sent": chunks_sent,
+                "parts_sent": parts_sent,
+            }
+        )
+
+    async def _handle_reply(self, request: web.Request) -> web.Response:
+        payload, err_resp = await self._parse_json_object(request)
+        if err_resp is not None or payload is None:
+            return err_resp  # type: ignore[return-value]
+
+        reply_id, err_resp = self._parse_optional_str(payload, "reply_id")
+        if err_resp is not None:
+            return err_resp
+        target, err_resp = self._parse_optional_str(payload, "target")
+        if err_resp is not None:
+            return err_resp
+        umo, err_resp = self._parse_optional_str(payload, "umo")
+        if err_resp is not None:
+            return err_resp
+        if not reply_id and not target and not umo:
+            return web.json_response(
+                {"ok": False, "error": "reply_id, target, or umo is required"},
+                status=400,
+            )
+
+        text, images, err_resp = self._parse_content_fields(payload)
+        if err_resp is not None:
+            return err_resp
 
         raw_status = payload.get("status")
         if raw_status is None:
@@ -337,11 +534,16 @@ class ReplyServer:
                 status=400,
             )
 
-        if not text and not images:
-            return web.json_response(
-                {"ok": False, "error": "text or images is required"},
-                status=400,
+        if target:
+            resolved_umo, _target_name, status_code, error_msg = (
+                self._resolve_named_target(target=target, umo=umo)
             )
+            if not resolved_umo:
+                return web.json_response(
+                    {"ok": False, "error": error_msg},
+                    status=status_code,
+                )
+            umo = resolved_umo
 
         target_umo, record, auth_error = self._authorize_target(
             reply_id=reply_id,
@@ -353,49 +555,13 @@ class ReplyServer:
                 status=403,
             )
 
-        chunks = split_text_chunks(text, self._config.max_chunk_chars)
-        messages_to_send: list[tuple[str, list[str]]] = []
-        if chunks:
-            for idx, chunk in enumerate(chunks):
-                chunk_images = images if idx == len(chunks) - 1 else []
-                messages_to_send.append((chunk, chunk_images))
-        else:
-            messages_to_send.append(("", images))
-
-        chunks_sent = 0
-        for chunk_text, chunk_images in messages_to_send:
-            chain = self._build_message_chain(chunk_text, chunk_images)
-            try:
-                sent = await self._send_message(target_umo, chain)
-            except ValueError as exc:
-                return web.json_response(
-                    {
-                        "ok": False,
-                        "error": redact_secrets(str(exc), (self._auth_token,)),
-                    },
-                    status=400,
-                )
-            except Exception as exc:  # noqa: BLE001
-                safe_err = redact_secrets(
-                    f"{type(exc).__name__}: {exc}",
-                    (self._auth_token,),
-                )
-                self._logger.error(
-                    "Reply delivery failed for umo=%s: %s",
-                    target_umo,
-                    safe_err,
-                )
-                return web.json_response(
-                    {"ok": False, "error": "delivery failed"},
-                    status=502,
-                )
-
-            if sent is False:
-                return web.json_response(
-                    {"ok": False, "error": "platform for target umo not found"},
-                    status=404,
-                )
-            chunks_sent += 1
+        chunks_sent, _parts_sent, err_resp = await self._deliver_chunks(
+            target_umo,
+            text,
+            images,
+        )
+        if err_resp is not None:
+            return err_resp
 
         sender_id = record.sender_id if record is not None else ""
         route = record.route if record is not None else ""

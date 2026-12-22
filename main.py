@@ -25,6 +25,7 @@ from .orca_bridge.commands import (
     format_help_reply,
     format_session_attached_reply,
     format_status_reply,
+    format_targets_reply,
     format_whoami_reply,
     has_at_component,
     is_bot_mentioned,
@@ -358,6 +359,15 @@ class OrcaBridgePlugin(Star):
                 await self._maybe_send_reject(event, cfg)
                 return
             await self._send_plain(event, format_bots_reply(cfg))
+            return
+
+        if parsed.kind == "targets":
+            auth = check_global_access(cfg, sender_ctx)
+            if not auth.allowed:
+                self._log_denied(sender_ctx, "targets", auth.reason)
+                await self._maybe_send_reject(event, cfg)
+                return
+            await self._send_plain(event, format_targets_reply(cfg))
             return
 
         if parsed.kind == "status":

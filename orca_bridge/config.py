@@ -29,7 +29,13 @@ def _to_bool(value: Any, default: bool = False) -> bool:
     return default
 
 
-def _to_int(value: Any, default: int, *, min_value: int | None = None) -> int:
+def _to_int(
+    value: Any,
+    default: int,
+    *,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
     if isinstance(value, bool):
         result = default
     else:
@@ -39,6 +45,8 @@ def _to_int(value: Any, default: int, *, min_value: int | None = None) -> int:
             result = default
     if min_value is not None and result < min_value:
         return min_value
+    if max_value is not None and result > max_value:
+        return max_value
     return result
 
 
@@ -180,6 +188,28 @@ class SessionConfig:
 
 
 @dataclass(frozen=True)
+class PushTargetConfig:
+    """Configuration for a named proactive push destination."""
+
+    name: str
+    umo: str = ""
+    enabled: bool = True
+    note: str = ""
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any]) -> PushTargetConfig | None:
+        name = _to_str(raw.get("name"))
+        if not name:
+            return None
+        return cls(
+            name=name,
+            umo=_to_str(raw.get("umo")),
+            enabled=_to_bool(raw.get("enabled"), True),
+            note=_to_str(raw.get("note")),
+        )
+
+
+@dataclass(frozen=True)
 class ReplyServerConfig:
     """Configuration for the embedded aiohttp reply server."""
 
@@ -191,13 +221,44 @@ class ReplyServerConfig:
     require_recent_session: bool = True
     session_ttl_hours: int = 72
     allowed_reply_umos: tuple[str, ...] = ()
+    push_targets: tuple[PushTargetConfig, ...] = ()
     max_chunk_chars: int = 1500
+    chunk_delay_seconds: float = 0.5
+    max_chunks_per_request: int = 6
 
     @property
     def reply_url(self) -> str:
         if not self.public_base_url:
             return ""
         return f"{self.public_base_url}/reply"
+
+    def enabled_push_targets(self) -> list[PushTargetConfig]:
+        return [target for target in self.push_targets if target.enabled and target.umo]
+
+    def enabled_push_target_names(self) -> list[str]:
+        return [target.name for target in self.enabled_push_targets()]
+
+    def find_push_target(
+        self,
+        name: str,
+        *,
+        include_disabled: bool = False,
+    ) -> PushTargetConfig | None:
+        key = str(name or "").strip().lower()
+        if not key:
+            return None
+        for target in self.push_targets:
+            if target.name.lower() != key:
+                continue
+            if include_disabled or (target.enabled and target.umo):
+                return target
+            return None
+        return None
+
+    def all_allowed_push_umos(self) -> set[str]:
+        return set(self.allowed_reply_umos) | {
+            target.umo for target in self.enabled_push_targets()
+        }
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> ReplyServerConfig:
@@ -211,6 +272,23 @@ class ReplyServerConfig:
             public_base_url = ""
         else:
             public_base_url = str(public_base_raw).strip().rstrip("/")
+
+        push_targets: list[PushTargetConfig] = []
+        seen_target_names: set[str] = set()
+        raw_targets = data.get("push_targets")
+        if isinstance(raw_targets, (list, tuple)):
+            for item in raw_targets:
+                if not isinstance(item, Mapping):
+                    continue
+                parsed = PushTargetConfig.from_mapping(item)
+                if parsed is None:
+                    continue
+                name_key = parsed.name.lower()
+                if name_key in seen_target_names:
+                    continue
+                seen_target_names.add(name_key)
+                push_targets.append(parsed)
+
         return cls(
             enabled=_to_bool(data.get("enabled"), True),
             host=host,
@@ -220,7 +298,20 @@ class ReplyServerConfig:
             require_recent_session=_to_bool(data.get("require_recent_session"), True),
             session_ttl_hours=_to_int(data.get("session_ttl_hours"), 72, min_value=1),
             allowed_reply_umos=_to_str_tuple(data.get("allowed_reply_umos")),
+            push_targets=tuple(push_targets),
             max_chunk_chars=_to_int(data.get("max_chunk_chars"), 1500, min_value=100),
+            chunk_delay_seconds=_to_float(
+                data.get("chunk_delay_seconds"),
+                0.5,
+                min_value=0.0,
+                max_value=5.0,
+            ),
+            max_chunks_per_request=_to_int(
+                data.get("max_chunks_per_request"),
+                6,
+                min_value=1,
+                max_value=20,
+            ),
         )
 
 

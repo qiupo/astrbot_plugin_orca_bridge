@@ -561,3 +561,103 @@ async def test_burst_coalescing_and_flush_on_exit(
     finally:
         await plugin.terminate()
         await hook_runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_id_umo_targets_commands_and_stateless_push_integration(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    plugin_mod = _load_plugin_module(monkeypatch)
+    ctx = FakeContext()
+    grp_4seg = "wechat_native:GroupMessage:account-demo|group|123456%40chatroom|owner_1"
+    grp_3seg = "wechat_native:GroupMessage:account-demo|group|123456%40chatroom"
+    cfg = {
+        "allowed_users": ["wechat_native:owner_1"],
+        "reject_reply_enabled": False,
+        "routes": [],
+        "session": {"enabled": True, "idle_timeout_minutes": 30},
+        "reply_server": {
+            "enabled": True,
+            "host": "127.0.0.1",
+            "port": 0,
+            "auth_token": "",
+            "require_recent_session": True,
+            "allowed_reply_umos": [],
+            "push_targets": [
+                {
+                    "name": "summary_group",
+                    "umo": grp_3seg,
+                    "enabled": True,
+                    "note": "每日摘要",
+                }
+            ],
+            "max_chunk_chars": 2000,
+            "chunk_delay_seconds": 0.0,
+            "max_chunks_per_request": 6,
+        },
+    }
+
+    plugin = plugin_mod.OrcaBridgePlugin(ctx, cfg, data_dir=tmp_path)
+    await plugin.initialize()
+    try:
+        token = (tmp_path / "reply_token.txt").read_text(encoding="utf-8").strip()
+        port = plugin._reply_server.bound_port
+
+        # /orca id and /orca umo in group show recommended 3-segment UMO.
+        for cmd in ("/orca id", "/orca umo"):
+            ev = FakeEvent(
+                cmd,
+                sender_id="owner_1",
+                is_private=False,
+                group_id="123456@chatroom",
+                session_id="account-demo|group|123456%40chatroom|owner_1",
+                umo=grp_4seg,
+            )
+            await plugin.on_all_messages(ev)
+            assert ev.stopped is True
+            out = ev.sent[0].get_plain_text()
+            assert f"群推送推荐 UMO（3段）：{grp_3seg}" in out
+
+        # Non-whitelisted user cannot list /orca targets.
+        ev_denied = FakeEvent("/orca targets", sender_id="stranger")
+        await plugin.on_all_messages(ev_denied)
+        assert ev_denied.stopped is True
+        assert ev_denied.sent == []
+
+        # Whitelisted user sees target alias/status/type/note without raw UMO.
+        ev_targets = FakeEvent("/orca targets", sender_id="owner_1")
+        await plugin.on_all_messages(ev_targets)
+        assert ev_targets.stopped is True
+        targets_text = ev_targets.sent[0].get_plain_text()
+        assert "summary_group [启用 | 群聊] - 每日摘要" in targets_text
+        assert grp_3seg not in targets_text
+        assert "123456%40chatroom" not in targets_text
+
+        # End-to-end /health + /push stateless delivery.
+        async with aiohttp.ClientSession() as client:
+            async with client.get(f"http://127.0.0.1:{port}/health") as resp:
+                assert resp.status == 200
+                health = await resp.json()
+                assert health["version"] == "0.3.0"
+                assert health["push_targets"] == ["summary_group"]
+                assert grp_3seg not in str(health)
+
+            async with client.post(
+                f"http://127.0.0.1:{port}/push",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"target": "summary_group", "text": "定时摘要"},
+            ) as resp:
+                assert resp.status == 200
+                body = await resp.json()
+                assert body["ok"] is True
+                assert body["target"] == "summary_group"
+                assert body["umo"] == grp_3seg
+                assert body["chunks_sent"] == 1
+                assert body["parts_sent"] == 1
+
+        assert len(ctx.sent_messages) == 1
+        assert ctx.sent_messages[0][0] == grp_3seg
+        assert ctx.sent_messages[0][1].get_plain_text() == "定时摘要"
+    finally:
+        await plugin.terminate()

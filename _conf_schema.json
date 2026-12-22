@@ -208,15 +208,64 @@
             },
             "allowed_reply_umos": {
                 "description": "允许主动推送的固定 UMO 列表",
-                "hint": "可选。列表中的 unified_msg_origin 会话允许在不依赖近期触发记录的情况下接收回发消息。",
+                "hint": "可选。兼容保留的固定 unified_msg_origin 白名单，允许在不依赖近期触发记录的情况下接收 /reply 或 /push 消息。",
                 "type": "list",
                 "default": []
+            },
+            "push_targets": {
+                "description": "命名主动推送目标",
+                "hint": "为定时任务等主动推送场景配置易读的目标别名（例如 daily_group）。/push 仅放行已启用的命名目标或 allowed_reply_umos。",
+                "type": "template_list",
+                "default": [],
+                "templates": {
+                    "push_target": {
+                        "name": "主动推送目标",
+                        "items": {
+                            "name": {
+                                "description": "目标名称",
+                                "hint": "唯一别名（例如 daily_group、owner_dm），用于 POST /push 或 POST /reply 的 target 字段及 /health 名称列表。",
+                                "type": "string",
+                                "default": ""
+                            },
+                            "umo": {
+                                "description": "目标会话 UMO",
+                                "hint": "目标会话的 unified_msg_origin。微信群聊推荐使用 /orca id 输出的 3 段格式（不含末尾发送者 ID）。",
+                                "type": "string",
+                                "default": ""
+                            },
+                            "enabled": {
+                                "description": "启用此推送目标",
+                                "hint": "关闭后 /push 与 /reply 的 target 别名将拒绝向该目标发送（返回 403）。",
+                                "type": "bool",
+                                "default": true
+                            },
+                            "note": {
+                                "description": "备注说明",
+                                "hint": "显示在 /orca targets 输出中，用于标注用途；切勿在此处填写密钥或完整 UMO。",
+                                "type": "string",
+                                "default": ""
+                            }
+                        }
+                    }
+                }
             },
             "max_chunk_chars": {
                 "description": "长文本分片上限（字符）",
                 "hint": "超过此长度的回复会按段落、换行或句号智能分片连续发送，避免平台单条超长失败（默认 1500，最小 100）。",
                 "type": "int",
                 "default": 1500
+            },
+            "chunk_delay_seconds": {
+                "description": "多分片发送间隔（秒）",
+                "hint": "多段文本或图片连续发送时在非末段后等待的秒数（默认 0.5，合法范围 0.0–5.0），可减少乱序与突发。",
+                "type": "float",
+                "default": 0.5
+            },
+            "max_chunks_per_request": {
+                "description": "单次请求最大发送段数",
+                "hint": "发送前校验 文本分片数 + 图片数 <= 此上限（默认 6，合法范围 1–20），超限直接返回 400，防止触发 wechat_native 60 秒 8 段静默熔断。",
+                "type": "int",
+                "default": 6
             }
         }
     }

@@ -17,7 +17,7 @@ Orca Bridge 将 Orca（支持 HTTP/HTTPS Webhook 的 AI Agent / 自动化工作�
 - **多 Orca Bot 路由与快捷别名**：使用 AstrBot 原生 `template_list` 配置多条路由，支持 `/orca <路由名或别名> <内容>`、默认路由 `/orca <内容>` 以及快捷指令 `/<别名> <内容>`（支持 `/`、`／` 及 `@机器人` 前缀）。
 - **严格发送者白名单（Fail-Closed）**：默认拒绝所有转发，支持 `sender_id`、`platform_name:sender_id`、`platform_id:sender_id`、平台白名单、群聊白名单、可选路由级白名单及管理员开关（默认关闭）；权限变更后自动清理失效的连续会话。
 - **引用与附件元信息提取**：自动提取引用回复文本以及图片、文件、语音、视频元信息（不触发同步下载）。
-- **安全异步回发服务**：基于 AstrBot 内置 `aiohttp.web`，支持 `GET /health` 与 `POST /reply`（Bearer Token 常量时间校验、会话授权持久化 SQLite + TTL、长文本智能分片、支持 `status: "progress"` 与 `end_session: true` 控制会话生命周期）。
+- **安全异步回发与无状态主动推送服务**：基于 AstrBot 内置 `aiohttp.web`，支持 `GET /health`、`POST /reply` 与无状态 `POST /push`（Bearer Token 常量时间校验、命名推送目标 `push_targets` + Fail-Closed 白名单、会话授权持久化 SQLite + TTL、长文本智能分片、分片间隔节流与单次段数上限保护、支持 `status: "progress"` 与 `end_session: true` 控制会话生命周期）。
 - **密钥零泄露**：Webhook payload 绝不包含 `auth_token`；WebUI 配置表单遮罩敏感字段（`webhook_url`、`auth_token`）；日志和错误回复自动脱敏所有 URL 与密钥。
 
 ## 安装方式
@@ -74,8 +74,11 @@ docker restart astrbot
    - `auth_token`：留空时自动在插件数据目录生成 `0600` 权限的 `reply_token.txt`（32 字节随机 hex）
    - `require_recent_session`：默认 `true`，仅允许回发近期白名单转发记录过的 `reply_id`/`umo` 或 `allowed_reply_umos`
    - `session_ttl_hours`：默认 `72` 小时，持久化到 SQLite（容器重启后仍有效）
-   - `allowed_reply_umos`：可选允许主动推送的固定 `umo` 列表
-   - `max_chunk_chars`：长文本分片上限，默认 `1500`
+   - `allowed_reply_umos`：可选兼容保留的固定 `umo` 白名单列表，允许在不依赖近期触发记录的情况下接收 `/reply` 或 `/push` 消息
+   - `push_targets`：命名主动推送目标列表（`template_list`），每项含 `name`、`umo`、`enabled`（默认 `true`）、`note`；供定时任务通过 `target` 别名无状态推送
+   - `max_chunk_chars`：长文本分片上限，默认 `1500`（摘要推送场景可适当调至 `2000`–`2500`）
+   - `chunk_delay_seconds`：多段连续发送时在非末段后等待的秒数，默认 `0.5`（合法范围 `0.0`–`5.0`）
+   - `max_chunks_per_request`：单次请求最大发送段数上限（`文本分片数 + 图片数`），默认 `6`（合法范围 `1`–`20`），超限直接返回 `400` 防止触发 `wechat_native` 静默熔断
 
 ### 查看自动生成的 `reply_token`
 
@@ -97,8 +100,9 @@ docker exec astrbot cat /AstrBot/data/plugin_data/astrbot_plugin_orca_bridge/rep
 | `/orca status` | 白名单 | 查看当前连续对话路由、剩余有效期、会话 ID、已发送轮次与待合并消息数 |
 | `/orca new [路由名] [消息]` | 白名单 | 开启新对话（flush 待合并消息后重置 `conversation_id` 与轮次；别称：`reset`/`新对话`/`重置`） |
 | `/orca exit` | 白名单 | 退出当前连续对话模式（flush 待合并消息；别称：`stop`/`leave`/`quit`/`退出`） |
-| `/orca whoami` | 所有人 | 仅返回发送者自己的 `sender_id`、`platform_name`、`platform_id`、`umo` 与授权状态 |
+| `/orca whoami`（或 `/orca id`、`/orca umo`） | 所有人 | 仅返回发送者自己的 `sender_id`、`platform_name`、`platform_id`、`umo` 与授权状态；在群聊中额外输出 3 段群推送推荐 UMO |
 | `/orca bots` | 白名单 | 列出已启用路由名、别名与说明（绝不输出 Webhook URL 或密钥） |
+| `/orca targets` | 白名单 | 列出已配置的命名推送目标名称、启用状态、类型（私聊/群聊）与备注（不输出完整 UMO 或密钥） |
 | `/orca help` | 所有人 | 输出简短使用说明 |
 
 命中指令、别名或连续会话消息后会调用 `event.stop_event()`，避免 AstrBot 默认 LLM 重复回复；连续对话中其他 `/` 指令在 `pass_through_slash_commands=true` 时会自动透传给 AstrBot。
@@ -179,8 +183,9 @@ curl -sS http://<YOUR_HOST>:6189/health
 {
   "ok": true,
   "plugin": "astrbot_plugin_orca_bridge",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "reply_enabled": true,
+  "push_targets": ["daily_group"],
   "platforms": [
     { "name": "wechat_native", "id": "wechat_native" },
     { "name": "qq_official", "id": "qq_official_example" }
@@ -188,11 +193,43 @@ curl -sS http://<YOUR_HOST>:6189/health
 }
 ```
 
+`push_targets` 仅返回已启用的目标名称列表，绝不暴露原始 `umo`、备注或任何密钥。
+
+### 无状态主动推送 `POST /push`
+
+专用于 Orca 定时任务摘要推送等无上下文场景，必须携带 `Authorization: Bearer <YOUR_REPLY_TOKEN>`（缺失或错误返回 `401`）。
+
+- 请求体支持 `target`（命名推送目标别名）或 `umo`（必须在已启用的 `push_targets` 或 `allowed_reply_umos` 中）；**不接受 `reply_id`**（传入即返回 `400`）。
+- **强制 Fail-Closed**：忽略 `require_recent_session` 与 `sessions.db` 近期会话记录；未知目标返回 `404`，禁用目标或不在白名单的 `umo` 返回 `403`。
+- **完全无状态**：不会调用 `touch_active_session` 或 `mark_reply_received`，绝不干扰正在进行的连续对话空闲超时或确认文案冷却。
+
+```bash
+curl -sS -X POST http://<YOUR_HOST>:6189/push \
+  -H 'Authorization: Bearer <YOUR_REPLY_TOKEN>' \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "target": "daily_group",
+    "text": "今日摘要：\n1. 任务完成\n2. 异常 0 项"
+  }'
+```
+
+成功返回：
+
+```json
+{
+  "ok": true,
+  "target": "daily_group",
+  "umo": "wechat_native:GroupMessage:account-demo|group|1234567890%40chatroom",
+  "chunks_sent": 1,
+  "parts_sent": 1
+}
+```
+
 ### 异步回发 `POST /reply`
 
 必须携带 `Authorization: Bearer <YOUR_REPLY_TOKEN>`（缺失或错误返回 `401`）。
 
-`reply_id` 与 `umo` 至少提供其一；同时提供时会校验一致性（不匹配返回 `403`）。
+`reply_id`、`target` 与 `umo` 至少提供其一；同时提供时会校验一致性（不匹配返回 `403`）。传入 `target` 时会解析到已启用 `push_targets` 的 `umo`（未知目标返回 `404`，禁用目标返回 `403`），并继续走既有鉴权逻辑。
 
 可选控制字段：
 - `status`：字符串，设为 `"progress"` 表示中间进度消息，不会重置确认文案冷却计时。
@@ -224,11 +261,20 @@ curl -sS -X POST http://<YOUR_HOST>:6189/reply \
 ```
 
 常见状态码：
-- `400`：请求 JSON 格式错误、缺少 `reply_id`/`umo`、缺少 `text`/`images`、图片 URL 非法或 `status`/`end_session` 类型错误。
+- `400`：请求 JSON 格式错误、缺少目标字段、`/push` 携带了 `reply_id`、缺少 `text`/`images`、图片 URL 非法、`status`/`end_session` 类型错误，或分片数超限（`{"ok": false, "error": "too_many_chunks", "chunks_required": N, "max_chunks_per_request": M}`）。
 - `401`：缺少或无效的 Bearer Token。
-- `403`：`reply_id` 不存在/过期、`reply_id` 与 `umo` 不匹配或目标会话未获授权。
-- `404`：未找到对应 `umo` 的已加载平台适配器。
+- `403`：`reply_id` 不存在/过期、`reply_id`/`target` 与 `umo` 不匹配、推送目标已禁用，或目标会话未获授权。
+- `404`：命名推送目标不存在，或未找到对应 `umo` 的已加载平台适配器。
 - `502`：底层平台发送消息异常。
+
+## `wechat_native` 主动推送注意事项
+
+- **真实 UMO 格式**：`wechat_native` 使用 `|` 分隔且 URL 编码的 `session_id`：
+  - 私聊（3 段）：`wechat_native:FriendMessage:account-demo|private|wxid_example`
+  - 群聊（推荐 3 段）：`wechat_native:GroupMessage:account-demo|group|1234567890%40chatroom`
+  - 在群聊中执行 `/orca id`（或 `/orca umo` / `/orca whoami`）时，插件会自动剥离 `unique_session=true` 带来的末尾 `|<sender_id>` 并输出 3 段群推送推荐 UMO。
+- **`LoopGuard` 防熔断保护**：`wechat_native` 在 60 秒内同一会话累计发出 `>=8` 段会触发 10 分钟静默熔断（且底层仍可能让 HTTP 返回 `200`）。本插件默认限制 `max_chunks_per_request=6`（按 `文本分片数 + 图片数` 计数，超限返回 `400 too_many_chunks`）并默认在非末段后等待 `chunk_delay_seconds=0.5` 秒。
+- **媒体与文件边界**：`wechat_native` 暂不支持发送普通 `File` 组件；图片 URL 受公网与 `80`/`443` 端口限制，私网/环回地址图床会下载失败。
 
 ## `qq_official` 被动回复窗口说明
 
