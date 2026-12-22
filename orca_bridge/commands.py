@@ -1,0 +1,341 @@
+"""Command parsing, event metadata extraction, and safe reply formatters."""
+
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass
+from typing import Any
+
+from .auth import AuthResult, SenderContext
+from .config import BridgeConfig, RouteConfig
+
+_LEADING_MENTIONS_RE = re.compile(r"^(?:@[^\s\u2005]+[\s\u2005]+)+")
+_HEAD_TAIL_RE = re.compile(r"^(\S+)(?:[ \t\r\n\u2005]+(.*))?$", flags=re.DOTALL)
+_SUBCOMMANDS = frozenset({"whoami", "bots", "help"})
+_COMMAND_PREFIXES = ("/", "／")
+
+
+@dataclass(frozen=True)
+class ParsedCommand:
+    """Result of parsing an incoming message against bridge commands and aliases."""
+
+    kind: str  # "whoami" | "bots" | "help" | "forward" | "no_default_route"
+    command: str
+    text: str
+    raw_text: str
+    route: RouteConfig | None = None
+    requested_target: str = ""
+
+
+def _split_head_tail(text: str) -> tuple[str, str]:
+    match = _HEAD_TAIL_RE.match(text)
+    if not match:
+        return "", ""
+    return match.group(1), match.group(2) or ""
+
+
+def _strip_leading_mentions(
+    text: str,
+    *,
+    force_strip: bool,
+) -> str:
+    match = _LEADING_MENTIONS_RE.match(text)
+    if not match:
+        return text
+    remainder = text[match.end() :]
+    if force_strip or remainder.startswith(_COMMAND_PREFIXES):
+        return remainder
+    return text
+
+
+def parse_command(
+    message_str: str,
+    config: BridgeConfig,
+    *,
+    consumed_wake_prefix: str = "",
+    allow_bare_orca: bool = False,
+    has_at_component: bool = False,
+) -> ParsedCommand | None:
+    """Parse ``/orca`` commands or configured route shortcut aliases.
+
+    Returns ``None`` when the message should not be intercepted by the bridge.
+    """
+    text = message_str or ""
+    if consumed_wake_prefix and not text.startswith(consumed_wake_prefix):
+        raw_text = f"{consumed_wake_prefix}{text}"
+    else:
+        raw_text = text
+
+    working = text.lstrip()
+    working = _strip_leading_mentions(
+        working,
+        force_strip=has_at_component or allow_bare_orca,
+    ).lstrip()
+
+    has_prefix = bool(consumed_wake_prefix)
+    if working.startswith(_COMMAND_PREFIXES):
+        has_prefix = True
+        working = working[1:].lstrip()
+
+    head, rest = _split_head_tail(working)
+    if not head:
+        return None
+
+    if head.lower() == "orca" and (has_prefix or allow_bare_orca):
+        if not rest:
+            return ParsedCommand(
+                kind="help",
+                command="orca",
+                text="",
+                raw_text=raw_text,
+            )
+        first_word, tail = _split_head_tail(rest)
+        lower_first = first_word.lower()
+        if not tail and lower_first in _SUBCOMMANDS:
+            return ParsedCommand(
+                kind=lower_first,
+                command="orca",
+                text="",
+                raw_text=raw_text,
+            )
+
+        matched_route = config.find_route(first_word)
+        if matched_route is not None:
+            return ParsedCommand(
+                kind="forward",
+                command="orca",
+                text=tail,
+                raw_text=raw_text,
+                route=matched_route,
+                requested_target=first_word,
+            )
+
+        default_route = config.resolve_default_route()
+        if default_route is not None:
+            return ParsedCommand(
+                kind="forward",
+                command="orca",
+                text=rest,
+                raw_text=raw_text,
+                route=default_route,
+            )
+
+        return ParsedCommand(
+            kind="no_default_route",
+            command="orca",
+            text=rest,
+            raw_text=raw_text,
+            requested_target=first_word,
+        )
+
+    if has_prefix:
+        alias_match = config.find_route_by_alias(head)
+        if alias_match is not None:
+            route, canonical_alias = alias_match
+            return ParsedCommand(
+                kind="forward",
+                command=canonical_alias,
+                text=rest,
+                raw_text=raw_text,
+                route=route,
+                requested_target=canonical_alias,
+            )
+
+    return None
+
+
+def _component_kind(comp: Any) -> str:
+    comp_type = getattr(comp, "type", None)
+    if comp_type is not None:
+        value = getattr(comp_type, "value", comp_type)
+        name = str(value).strip()
+        if "." in name:
+            name = name.rsplit(".", 1)[-1]
+        return name.lower()
+    return comp.__class__.__name__.lower()
+
+
+def _safe_str(value: Any) -> str:
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def _extract_reply_text(comp: Any) -> str:
+    message_str = _safe_str(getattr(comp, "message_str", ""))
+    if message_str:
+        return message_str
+
+    chain = getattr(comp, "chain", None)
+    if isinstance(chain, (list, tuple)):
+        parts: list[str] = []
+        for child in chain:
+            if _component_kind(child) == "plain":
+                child_text = _safe_str(getattr(child, "text", ""))
+                if child_text:
+                    parts.append(child_text)
+        if parts:
+            return " ".join(parts)
+
+    return _safe_str(getattr(comp, "text", ""))
+
+
+def _extract_attachment_info(comp: Any, kind: str) -> dict[str, str]:
+    url = _safe_str(getattr(comp, "url", ""))
+    name = _safe_str(getattr(comp, "name", ""))
+
+    if kind == "file":
+        # CRITICAL: Never access comp.file on AstrBot's File component because
+        # that property triggers a warning/sync download attempt.
+        raw_path = _safe_str(getattr(comp, "file_", ""))
+    else:
+        raw_path = _safe_str(getattr(comp, "file", ""))
+
+    if not url and raw_path.startswith(("http://", "https://")):
+        url = raw_path
+    if not name:
+        path_candidate = _safe_str(getattr(comp, "path", "")) or raw_path
+        if path_candidate and not path_candidate.startswith(
+            ("http://", "https://", "base64://")
+        ):
+            name = os.path.basename(path_candidate)
+        elif url:
+            name = os.path.basename(url.split("?", 1)[0].split("#", 1)[0])
+
+    return {
+        "type": kind,
+        "name": name,
+        "url": url,
+    }
+
+
+def _get_event_messages(event: Any) -> list[Any]:
+    getter = getattr(event, "get_messages", None)
+    if callable(getter):
+        messages = getter()
+        if isinstance(messages, (list, tuple)):
+            return list(messages)
+    msg_obj = getattr(event, "message_obj", None)
+    raw_messages = getattr(msg_obj, "message", None)
+    if isinstance(raw_messages, (list, tuple)):
+        return list(raw_messages)
+    return []
+
+
+def has_at_component(event: Any) -> bool:
+    """Return True if the event message chain contains an At mention component."""
+    for comp in _get_event_messages(event):
+        if _component_kind(comp) in {"at", "atall"}:
+            return True
+    return False
+
+
+def extract_quote_and_attachments(
+    event: Any,
+) -> tuple[str, list[dict[str, str]]]:
+    """Extract quoted reply text and attachment metadata without downloading media."""
+    quote_parts: list[str] = []
+    attachments: list[dict[str, str]] = []
+
+    for comp in _get_event_messages(event):
+        kind = _component_kind(comp)
+        if kind == "reply":
+            reply_text = _extract_reply_text(comp)
+            if reply_text:
+                quote_parts.append(reply_text)
+        elif kind in {"image", "file", "video", "record"}:
+            attachments.append(_extract_attachment_info(comp, kind))
+
+    return "\n".join(quote_parts).strip(), attachments
+
+
+def _call_or_default(obj: Any, attr: str, default: Any) -> Any:
+    value = getattr(obj, attr, default)
+    if callable(value):
+        try:
+            return value()
+        except TypeError:
+            return default
+    return value
+
+
+def extract_sender_context(event: Any) -> SenderContext:
+    """Extract platform-agnostic sender and chat context from an AstrBot event."""
+    platform_name = _safe_str(_call_or_default(event, "get_platform_name", ""))
+    platform_id = _safe_str(_call_or_default(event, "get_platform_id", ""))
+    sender_id = _safe_str(_call_or_default(event, "get_sender_id", ""))
+    sender_name = _safe_str(_call_or_default(event, "get_sender_name", ""))
+    is_admin = bool(_call_or_default(event, "is_admin", False))
+    is_private = bool(_call_or_default(event, "is_private_chat", False))
+    group_id = _safe_str(_call_or_default(event, "get_group_id", ""))
+    session_id = _safe_str(_call_or_default(event, "get_session_id", ""))
+    umo = _safe_str(getattr(event, "unified_msg_origin", ""))
+    return SenderContext(
+        sender_id=sender_id,
+        sender_name=sender_name,
+        platform_name=platform_name,
+        platform_id=platform_id,
+        is_admin=is_admin,
+        is_private=is_private,
+        group_id=group_id,
+        session_id=session_id,
+        umo=umo,
+    )
+
+
+def format_whoami_reply(ctx: SenderContext, auth: AuthResult) -> str:
+    """Format caller-only identity info for allowlist onboarding (zero secrets)."""
+    status_label = "已授权" if auth.allowed else f"未授权（{auth.reason}）"
+    suggested = (
+        f"{ctx.platform_name}:{ctx.sender_id}"
+        if ctx.platform_name and ctx.sender_id
+        else ctx.sender_id
+    )
+    lines = [
+        "当前会话信息：",
+        f"- sender_id: {ctx.sender_id or '(空)'}",
+        f"- platform_name: {ctx.platform_name or '(空)'}",
+        f"- platform_id: {ctx.platform_id or '(空)'}",
+        f"- umo: {ctx.umo or '(空)'}",
+        f"- 白名单状态: {status_label}",
+    ]
+    if suggested:
+        lines.append(f"- 推荐白名单条目: {suggested}")
+    return "\n".join(lines)
+
+
+def format_bots_reply(config: BridgeConfig) -> str:
+    """Format enabled routes without exposing Webhook URLs, tokens, or allowlists."""
+    enabled = config.enabled_routes()
+    if not enabled:
+        return "当前没有已启用的 Orca 路由。请在 AstrBot WebUI 中配置 routes。"
+
+    default_route = config.resolve_default_route()
+    default_name = default_route.name if default_route else ""
+    lines = ["已启用的 Orca 路由："]
+    for route in enabled:
+        tag = " [默认]" if route.name == default_name else ""
+        alias_text = (
+            f" | 别名: {', '.join('/' + a for a in route.aliases)}"
+            if route.aliases
+            else ""
+        )
+        desc_text = f" - {route.description}" if route.description else ""
+        lines.append(f"- {route.name}{tag}{alias_text}{desc_text}")
+    return "\n".join(lines)
+
+
+def format_help_reply() -> str:
+    """Format concise usage instructions without leaking routes or secrets."""
+    return "\n".join(
+        [
+            "Orca Bridge 使用说明：",
+            "- /orca <路由名或别名> <消息内容>：转发到指定 Orca Bot",
+            "- /orca <消息内容>：转发到默认路由（或唯一已启用路由）",
+            "- /<别名> <消息内容>：通过路由快捷别名直接触发",
+            "- /orca whoami：查看你自己的 sender_id / platform / umo 与授权状态",
+            "- /orca bots：查看已启用的路由列表（仅白名单用户可用）",
+            "- /orca help：显示本帮助信息",
+        ]
+    )

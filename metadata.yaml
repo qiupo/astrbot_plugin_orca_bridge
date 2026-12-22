@@ -1,0 +1,8 @@
+name: astrbot_plugin_orca_bridge
+display_name: Orca Bridge
+desc: 全平台通用的 AstrBot ↔ Orca 双向桥接插件，支持多 Bot Webhook 路由、严格白名单鉴权与异步结果回发。
+help: 发送 /orca help 查看使用说明，发送 /orca whoami 查看当前会话与发送者 ID。
+version: v0.1.0
+author: qiupo
+repo: https://github.com/qiupo/astrbot_plugin_orca_bridge
+astrbot_version: ">=4.29.4"

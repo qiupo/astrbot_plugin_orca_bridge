@@ -1,0 +1,166 @@
+{
+    "allowed_users": {
+        "description": "全局发送者白名单",
+        "hint": "允许触发 Orca 桥接的用户 ID 列表。支持纯 sender_id，也支持 platform_name:sender_id 或 platform_id:sender_id（推荐，可避免跨平台 ID 冲突）。留空且未开启允许管理员时，默认拒绝所有转发。",
+        "type": "list",
+        "default": []
+    },
+    "allow_astrbot_admins": {
+        "description": "允许 AstrBot 管理员触发",
+        "hint": "默认关闭（严格遵守仅白名单用户可触发）。仅在你确认 AstrBot admins_id 全部可信时开启。",
+        "type": "bool",
+        "default": false
+    },
+    "allowed_platforms": {
+        "description": "允许触发的平台白名单",
+        "hint": "留空表示允许所有已接入平台；如需限制，可填写 platform_name 或 platform_id（例如 wechat_native、qq_official）。",
+        "type": "list",
+        "default": []
+    },
+    "allowed_groups": {
+        "description": "允许触发的群聊白名单",
+        "hint": "留空表示不限制群聊；非空时群聊消息还需匹配群 ID（支持纯 group_id 或 platform:group_id），私聊不受此项拦截。",
+        "type": "list",
+        "default": []
+    },
+    "default_route": {
+        "description": "默认路由名称或别名",
+        "hint": "当用户发送 /orca <消息内容>（未指定路由名）时使用；留空且仅存在一条已启用路由时会自动使用该路由。",
+        "type": "string",
+        "default": ""
+    },
+    "reject_reply_enabled": {
+        "description": "未授权时发送拒绝提示",
+        "hint": "默认关闭，避免在群聊中被他人误触发时刷屏。",
+        "type": "bool",
+        "default": false
+    },
+    "reject_reply_message": {
+        "description": "未授权拒绝提示文案",
+        "hint": "仅在开启“未授权时发送拒绝提示”后生效。",
+        "type": "string",
+        "default": "当前账号无权使用 Orca 桥接功能。"
+    },
+    "routes": {
+        "description": "Orca Bot 路由列表",
+        "type": "template_list",
+        "hint": "添加一条或多条 Orca Bot Webhook 路由。可通过 /orca <路由名或别名> <内容> 或快捷指令 /<别名> <内容> 触发。",
+        "default": [],
+        "templates": {
+            "orca_route": {
+                "name": "Orca Bot 路由",
+                "items": {
+                    "name": {
+                        "description": "路由名称",
+                        "hint": "唯一标识名称（例如 review、ops），用于 /orca <路由名> 触发及回发日志标识。",
+                        "type": "string",
+                        "default": ""
+                    },
+                    "enabled": {
+                        "description": "启用此路由",
+                        "hint": "关闭后该路由不会响应 /orca 或快捷别名触发。",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "description": {
+                        "description": "路由说明",
+                        "hint": "显示在 /orca bots 输出中，切勿在此处填写密钥或完整 Webhook URL。",
+                        "type": "string",
+                        "default": ""
+                    },
+                    "webhook_url": {
+                        "description": "Orca Webhook URL",
+                        "hint": "接收 POST JSON payload 的目标地址（仅支持 http:// 或 https://）。插件不会在日志或聊天回复中输出此地址。",
+                        "type": "string",
+                        "default": ""
+                    },
+                    "aliases": {
+                        "description": "快捷指令别名",
+                        "hint": "例如 [\"复盘\", \"视频复盘\"]，配置后白名单用户可直接发送 /复盘 <内容> 触发该路由（无需输入前置斜杠）。",
+                        "type": "list",
+                        "default": []
+                    },
+                    "ack_message": {
+                        "description": "即时确认提示文案",
+                        "hint": "转发成功后立即回复给用户，支持 {route} 占位符；留空则不发送确认提示。",
+                        "type": "string",
+                        "default": "已转发给 Orca（{route}），处理完成后会回复到这里。"
+                    },
+                    "timeout_seconds": {
+                        "description": "Webhook 请求超时（秒）",
+                        "hint": "单次转发请求的超时时间，最小为 1 秒。",
+                        "type": "int",
+                        "default": 15
+                    },
+                    "allowed_users": {
+                        "description": "路由级发送者白名单（可选）",
+                        "hint": "留空表示继承全局白名单；非空时仅允许同时满足全局白名单和此列表的用户触发该路由。",
+                        "type": "list",
+                        "default": []
+                    }
+                }
+            }
+        }
+    },
+    "reply_server": {
+        "description": "异步回发 HTTP 服务配置",
+        "hint": "用于接收 Orca 处理完成后的 POST /reply 请求，并通过 AstrBot 通用接口回发到任意平台会话。",
+        "type": "object",
+        "items": {
+            "enabled": {
+                "description": "启用回发服务",
+                "hint": "开启后在插件初始化时启动轻量 aiohttp HTTP 服务，在插件卸载/重载时优雅关闭。",
+                "type": "bool",
+                "default": true
+            },
+            "host": {
+                "description": "监听地址",
+                "hint": "容器 host 网络模式下建议保持 0.0.0.0；仅本机调用可改为 127.0.0.1。",
+                "type": "string",
+                "default": "0.0.0.0"
+            },
+            "port": {
+                "description": "监听端口",
+                "hint": "回发服务监听端口，请确保与其他服务不冲突（默认 6189）。",
+                "type": "int",
+                "default": 6189
+            },
+            "public_base_url": {
+                "description": "对外可访问基础 URL",
+                "hint": "写入 Webhook payload 的 reply.url 字段（会自动拼接 /reply），不要包含末尾斜杠。",
+                "type": "string",
+                "default": "http://192.168.123.43:6189"
+            },
+            "auth_token": {
+                "description": "回发鉴权 Bearer Token",
+                "hint": "留空时会自动在插件数据目录生成 0600 权限的 reply_token.txt 保存 32 字节随机密钥；绝对不会写入 Webhook payload 或日志。",
+                "type": "string",
+                "default": ""
+            },
+            "require_recent_session": {
+                "description": "仅允许回发近期已授权会话",
+                "hint": "默认开启。仅允许向白名单转发记录过的 reply_id/umo（有效期内）或 allowed_reply_umos 列表中的会话回发。",
+                "type": "bool",
+                "default": true
+            },
+            "session_ttl_hours": {
+                "description": "会话授权有效期（小时）",
+                "hint": "已记录的 reply_id 和会话 UMO 持久化在插件数据目录 SQLite 中，重启后在有效期内仍可回发。",
+                "type": "int",
+                "default": 72
+            },
+            "allowed_reply_umos": {
+                "description": "允许主动推送的固定 UMO 列表",
+                "hint": "可选。列表中的 unified_msg_origin 会话允许在不依赖近期触发记录的情况下接收回发消息。",
+                "type": "list",
+                "default": []
+            },
+            "max_chunk_chars": {
+                "description": "长文本分片上限（字符）",
+                "hint": "超过此长度的回复会按段落、换行或句号智能分片连续发送，避免平台单条超长失败（默认 1500，最小 100）。",
+                "type": "int",
+                "default": 1500
+            }
+        }
+    }
+}
